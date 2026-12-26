@@ -355,12 +355,13 @@ void testScrollBarDragEngineLifecycle() {
     smc::DwellEngine engine;
     smc::ContextKey vBar("notepad.exe", "Notepad", "Thumb");
 
-    // 1. Vertical scrollbar grab using shared dwellTimeMs, then dwell release after scrollBarReleaseMs.
+    // 1. Vertical scrollbar grab using shared dwellTimeMs; staying within <=120px holds indefinitely even when motionless.
     engine.onMouseMove(20, 0, 1000, 300, false, 1000, cfg);
     EXPECT(engine.previewAction(1200, vBar, false, cfg, learner) == smc::PredictedAction::ScrollBarDrag);
     auto grab = engine.pollDwellFire(1400, 50, 500, vBar, false, cfg, learner, false);
     EXPECT(grab.has_value() && grab->action == smc::PredictedAction::ScrollBarDrag);
     EXPECT(engine.isDragHolding());
+    EXPECT(!engine.isDragOutsideBand());
     EXPECT(engine.needsTimer());
 
     // Synthetic LEFTDOWN arriving from OS must not disturb drag hold.
@@ -368,56 +369,71 @@ void testScrollBarDragEngineLifecycle() {
     EXPECT(engine.isDragHolding());
     EXPECT(engine.pollDragRelease(1410, cfg) == smc::DragReleaseReason::None);
 
-    // Dragging vertically resets idle release timer.
-    engine.onMouseMove(0, 80, 1000, 380, false, 1700, cfg);
-    EXPECT(engine.pollDragRelease(2000, cfg) == smc::DragReleaseReason::None);
-    EXPECT(std::abs(engine.getDragReleaseProgress(1950, cfg) - 0.5) < 1e-6);
+    // Motionless inside band well past scrollBarReleaseMs -> stays held with 0.0 progress.
+    EXPECT(engine.pollDragRelease(3000, cfg) == smc::DragReleaseReason::None);
+    EXPECT(engine.isDragHolding());
+    EXPECT(engine.getDragReleaseProgress(3000, cfg) == 0.0);
 
-    // Small jitter within moveThresholdPx does not prevent release timeout.
-    engine.onMouseMove(2, 2, 1002, 382, false, 2050, cfg);
-    EXPECT(engine.pollDragRelease(2199, cfg) == smc::DragReleaseReason::None);
-    EXPECT(engine.pollDragRelease(2200, cfg) == smc::DragReleaseReason::DwellTimeout);
+    // Moving vertically and laterally up to exactly 120px stays inside band.
+    engine.onMouseMove(120, 80, 1120, 380, false, 3100, cfg);
+    EXPECT(!engine.isDragOutsideBand());
+    EXPECT(engine.pollDragRelease(4000, cfg) == smc::DragReleaseReason::None);
+    EXPECT(engine.getDragReleaseProgress(4000, cfg) == 0.0);
+
+    // 2. Crossing >120px starts countdown; moving back inside cancels countdown and keeps dragging.
+    engine.onMouseMove(10, 0, 1130, 380, false, 4100, cfg);
+    EXPECT(engine.isDragOutsideBand());
+    EXPECT(engine.pollDragRelease(4350, cfg) == smc::DragReleaseReason::None);
+    EXPECT(std::abs(engine.getDragReleaseProgress(4350, cfg) - 0.5) < 1e-6);
+
+    // Return inside <=120px before timeout -> timer cancels and hold continues.
+    engine.onMouseMove(-30, 0, 1100, 380, false, 4400, cfg);
+    EXPECT(!engine.isDragOutsideBand());
+    EXPECT(engine.getDragReleaseProgress(4400, cfg) == 0.0);
+    EXPECT(engine.pollDragRelease(5500, cfg) == smc::DragReleaseReason::None);
+    EXPECT(engine.isDragHolding());
+
+    // 3. Crossing >120px and remaining outside (even while continuing to move further away) releases after scrollBarReleaseMs.
+    engine.onMouseMove(30, 0, 1130, 380, false, 6000, cfg);
+    EXPECT(engine.isDragOutsideBand());
+    // Moving further outside at 6200ms must NOT reset the leave timer started at 6000ms.
+    engine.onMouseMove(50, 10, 1180, 390, false, 6200, cfg);
+    EXPECT(engine.pollDragRelease(6499, cfg) == smc::DragReleaseReason::None);
+    EXPECT(engine.pollDragRelease(6500, cfg) == smc::DragReleaseReason::LateralPeelOff);
     EXPECT(!engine.isDragHolding());
     EXPECT(!engine.isDwellActive());
     // Must not immediately start another click/grab without crossing move threshold.
-    EXPECT(!engine.pollDwellFire(3000, 52, 500, vBar, false, cfg, learner, false).has_value());
+    EXPECT(!engine.pollDwellFire(7000, 52, 500, vBar, false, cfg, learner, false).has_value());
 
-    // 2. Lateral peel-off on vertical scrollbar (horizontal deviation > 120px).
-    engine.onMouseMove(20, 0, 1000, 300, false, 4000, cfg);
-    auto grab2 = engine.pollDwellFire(4400, 54, 500, vBar, false, cfg, learner, false);
-    EXPECT(grab2.has_value() && engine.isDragHolding());
-    engine.onMouseMove(100, 0, 1100, 300, false, 4500, cfg);
-    EXPECT(engine.pollDragRelease(4500, cfg) == smc::DragReleaseReason::None);
-    engine.onMouseMove(25, 0, 1125, 300, false, 4550, cfg);
-    EXPECT(engine.pollDragRelease(4550, cfg) == smc::DragReleaseReason::LateralPeelOff);
-    EXPECT(!engine.isDragHolding());
-
-    // 3. Horizontal scrollbar stays held during wide X movement, peels off on Y > 120px.
-    engine.onMouseMove(20, 0, 400, 800, false, 5000, cfg);
-    auto grab3 = engine.pollDwellFire(5400, 55, 500, vBar, false, cfg, learner, true);
+    // 4. Horizontal scrollbar stays held during wide X movement, peels off after Y >120px for scrollBarReleaseMs.
+    engine.onMouseMove(20, 0, 400, 800, false, 8000, cfg);
+    auto grab3 = engine.pollDwellFire(8400, 55, 500, vBar, false, cfg, learner, true);
     EXPECT(grab3.has_value() && engine.isDragHolding());
-    engine.onMouseMove(250, 0, 650, 800, false, 5500, cfg);
-    EXPECT(engine.pollDragRelease(5500, cfg) == smc::DragReleaseReason::None);
-    engine.onMouseMove(0, 130, 650, 930, false, 5600, cfg);
-    EXPECT(engine.pollDragRelease(5600, cfg) == smc::DragReleaseReason::LateralPeelOff);
+    engine.onMouseMove(250, 0, 650, 800, false, 8500, cfg);
+    EXPECT(!engine.isDragOutsideBand());
+    EXPECT(engine.pollDragRelease(9500, cfg) == smc::DragReleaseReason::None);
+    engine.onMouseMove(0, 130, 650, 930, false, 9600, cfg);
+    EXPECT(engine.isDragOutsideBand());
+    EXPECT(engine.pollDragRelease(10099, cfg) == smc::DragReleaseReason::None);
+    EXPECT(engine.pollDragRelease(10100, cfg) == smc::DragReleaseReason::LateralPeelOff);
 
-    // 4. Real mouse button press cancels drag without recording Signal A/B observations.
-    engine.onMouseMove(20, 0, 1000, 300, false, 6000, cfg);
-    (void)engine.pollDwellFire(6400, 56, 500, vBar, false, cfg, learner, false);
+    // 5. Real mouse button press cancels drag immediately without recording Signal A/B observations.
+    engine.onMouseMove(20, 0, 1000, 300, false, 11000, cfg);
+    (void)engine.pollDwellFire(11400, 56, 500, vBar, false, cfg, learner, false);
     EXPECT(engine.isDragHolding());
-    engine.onMouseButtonOrWheel(0x1, 0x0, false, false, 1000, 300, vBar, false, 6500, 56, 500, 4, 4, cfg, learner);
-    engine.onMouseButtonOrWheel(0x0, 0x1, false, false, 1000, 300, vBar, false, 6520, 56, 500, 4, 4, cfg, learner);
-    EXPECT(engine.pollDragRelease(6520, cfg) == smc::DragReleaseReason::Cancelled);
+    engine.onMouseButtonOrWheel(0x1, 0x0, false, false, 1000, 300, vBar, false, 11500, 56, 500, 4, 4, cfg, learner);
+    engine.onMouseButtonOrWheel(0x0, 0x1, false, false, 1000, 300, vBar, false, 11520, 56, 500, 4, 4, cfg, learner);
+    EXPECT(engine.pollDragRelease(11520, cfg) == smc::DragReleaseReason::Cancelled);
     EXPECT(!engine.isDragHolding());
     EXPECT(!engine.hasPendingManualClick());
     EXPECT(learner.findRule(vBar) == nullptr);
 
-    // 5. Modifier held cancels drag cleanly.
-    engine.onMouseMove(20, 0, 1000, 300, false, 7000, cfg);
-    (void)engine.pollDwellFire(7400, 57, 500, vBar, false, cfg, learner, false);
+    // 6. Modifier held cancels drag immediately.
+    engine.onMouseMove(20, 0, 1000, 300, false, 12000, cfg);
+    (void)engine.pollDwellFire(12400, 57, 500, vBar, false, cfg, learner, false);
     EXPECT(engine.isDragHolding());
-    engine.onMouseMove(1, 0, 1001, 300, true, 7500, cfg);
-    EXPECT(engine.pollDragRelease(7500, cfg) == smc::DragReleaseReason::Cancelled);
+    engine.onMouseMove(1, 0, 1001, 300, true, 12500, cfg);
+    EXPECT(engine.pollDragRelease(12500, cfg) == smc::DragReleaseReason::Cancelled);
     EXPECT(!engine.isDragHolding());
 }
 

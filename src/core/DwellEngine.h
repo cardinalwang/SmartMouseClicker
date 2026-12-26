@@ -52,15 +52,13 @@ public:
                                   ? std::abs(cursorY - dragAnchorY_)
                                   : std::abs(cursorX - dragAnchorX_);
             if (lateralDist > cfg.scrollBarPeelOffPx) {
-                pendingDragRelease_ = DragReleaseReason::LateralPeelOff;
-                return;
-            }
-
-            if (std::abs(cursorX - dragIdleAnchorX_) > cfg.moveThresholdPx ||
-                std::abs(cursorY - dragIdleAnchorY_) > cfg.moveThresholdPx) {
-                dragIdleAnchorX_ = cursorX;
-                dragIdleAnchorY_ = cursorY;
-                dragLastMoveMs_ = nowMs;
+                if (!dragOutsideBand_) {
+                    dragOutsideBand_ = true;
+                    dragLeftBandMs_ = nowMs;
+                }
+            } else {
+                dragOutsideBand_ = false;
+                dragLeftBandMs_ = 0;
             }
             return;
         }
@@ -206,10 +204,10 @@ public:
     }
 
     double getDragReleaseProgress(int64_t nowMs, const AppConfig& cfg) const {
-        if (!dragHolding_ || cfg.scrollBarReleaseMs <= 0) {
+        if (!dragHolding_ || !dragOutsideBand_ || cfg.scrollBarReleaseMs <= 0) {
             return 0.0;
         }
-        double elapsed = static_cast<double>(nowMs - dragLastMoveMs_);
+        double elapsed = static_cast<double>(nowMs - dragLeftBandMs_);
         return std::clamp(elapsed / static_cast<double>(cfg.scrollBarReleaseMs), 0.0, 1.0);
     }
 
@@ -244,10 +242,9 @@ public:
             dragHolding_ = true;
             dragAnchorX_ = lastCursorX_;
             dragAnchorY_ = lastCursorY_;
-            dragIdleAnchorX_ = lastCursorX_;
-            dragIdleAnchorY_ = lastCursorY_;
             dragIsHorizontal_ = isHorizontalScrollBar;
-            dragLastMoveMs_ = nowMs;
+            dragOutsideBand_ = false;
+            dragLeftBandMs_ = 0;
             pendingDragRelease_ = DragReleaseReason::None;
             lastAutoClick_.valid = false;
 
@@ -310,9 +307,9 @@ public:
             finishDragHold();
             return DragReleaseReason::Cancelled;
         }
-        if ((nowMs - dragLastMoveMs_) >= cfg.scrollBarReleaseMs) {
+        if (dragOutsideBand_ && (nowMs - dragLeftBandMs_) >= cfg.scrollBarReleaseMs) {
             finishDragHold();
-            return DragReleaseReason::DwellTimeout;
+            return DragReleaseReason::LateralPeelOff;
         }
         return DragReleaseReason::None;
     }
@@ -355,6 +352,7 @@ public:
 
     bool isDwellActive() const { return dwellActive_; }
     bool isDragHolding() const { return dragHolding_; }
+    bool isDragOutsideBand() const { return dragHolding_ && dragOutsideBand_; }
     bool hasPendingManualClick() const { return pendingManualClick_.valid; }
     bool needsTimer() const { return dwellActive_ || pendingManualClick_.valid || dragHolding_; }
     int lastCursorX() const { return lastCursorX_; }
@@ -363,6 +361,8 @@ public:
 private:
     void finishDragHold() {
         dragHolding_ = false;
+        dragOutsideBand_ = false;
+        dragLeftBandMs_ = 0;
         pendingDragRelease_ = DragReleaseReason::None;
         dwellActive_ = false;
         deltaX_ = 0;
@@ -399,10 +399,9 @@ private:
     bool dragHolding_ = false;
     int dragAnchorX_ = 0;
     int dragAnchorY_ = 0;
-    int dragIdleAnchorX_ = 0;
-    int dragIdleAnchorY_ = 0;
     bool dragIsHorizontal_ = false;
-    int64_t dragLastMoveMs_ = 0;
+    bool dragOutsideBand_ = false;
+    int64_t dragLeftBandMs_ = 0;
     DragReleaseReason pendingDragRelease_ = DragReleaseReason::None;
 
     LastAutoClick lastAutoClick_;

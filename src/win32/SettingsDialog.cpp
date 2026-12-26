@@ -268,7 +268,7 @@ void SettingsDialog::createControls(HWND hWnd) {
     SendMessageW(trkScrollRelease_, TBM_SETPAGESIZE, 0, 2);
     lblScrollReleaseVal_ = addT1(createCtrl(L"STATIC", L"0.50 秒", SS_RIGHT, 0, 540, 290, 84, 22, 0, hWnd));
     if (boldFont_) SendMessageW(lblScrollReleaseVal_, WM_SETFONT, reinterpret_cast<WPARAM>(boldFont_), TRUE);
-    addT1(createCtrl(L"STATIC", L"拖曳中停住此秒數自動放開，或橫向拉離 120px／按 Esc 立即放開",
+    addT1(createCtrl(L"STATIC", L"需偏離捲軸超過 120px 且持續此秒數才自動放開（按 Esc／實體鍵可立即放開）",
                      0, 0, 182, 316, 442, 18, 0, hWnd));
 
     chkDoubleDwell_ = addT1(createCtrl(L"BUTTON", L"免按鍵二次停頓自動補雙擊（2.5 秒內微移再停同處即雙擊並學習）",
