@@ -1,2 +1,10 @@
-x64
-x86
+build/
+x64/
+x86/
+*.exe
+*.o
+*.obj
+*.res
+*.pdb
+*.tmp
+SmartMouseClicker.json

@@ -1,0 +1,42 @@
+name: Build and Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run C++17 core unit tests
+        run: make test
+
+  windows-build:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        arch: [ x64, x86 ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Compile SmartMouseClicker (${{ matrix.arch }})
+        shell: cmd
+        run: |
+          if not exist "${{ matrix.arch }}" mkdir "${{ matrix.arch }}"
+          rc /nologo /fo "${{ matrix.arch }}\SmartMouseClicker.res" MouseButtonClicker.rc
+          cl /nologo /std:c++17 /O2 /EHsc /utf-8 /W4 /DUNICODE /D_UNICODE /Fe"${{ matrix.arch }}\SmartMouseClicker.exe" /Fo"${{ matrix.arch }}\\" src\win32\main.cpp src\win32\TrayApp.cpp src\win32\SettingsDialog.cpp src\win32\OverlayRing.cpp src\win32\UiContextProbe.cpp src\win32\AppStorage.cpp "${{ matrix.arch }}\SmartMouseClicker.res" /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib comctl32.lib ole32.lib oleaut32.lib uuid.lib advapi32.lib uiautomationcore.lib
+          dir "${{ matrix.arch }}\SmartMouseClicker.exe"
+      - name: Package executable
+        shell: pwsh
+        run: Compress-Archive -Path "${{ matrix.arch }}\SmartMouseClicker.exe" -DestinationPath "SmartMouseClicker-win-${{ matrix.arch }}.zip"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartMouseClicker-win-${{ matrix.arch }}
+          path: SmartMouseClicker-win-${{ matrix.arch }}.zip
