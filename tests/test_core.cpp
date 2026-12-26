@@ -288,6 +288,139 @@ void testSelfProcessNeverLearnsOrDoubleDwells() {
     EXPECT(learner.findRule(selfCtx) == nullptr);
 }
 
+void testScrollBarConfigAndPrediction() {
+    smc::AppConfig cfg;
+    EXPECT(cfg.autoScrollBarDragEnabled == true);
+    EXPECT(cfg.scrollBarReleaseMs == 500);
+    EXPECT(cfg.scrollBarPeelOffPx == 120);
+
+    cfg.scrollBarReleaseMs = 10;
+    cfg.scrollBarPeelOffPx = 999;
+    cfg.clamp();
+    EXPECT(cfg.scrollBarReleaseMs == 150);
+    EXPECT(cfg.scrollBarPeelOffPx == 400);
+
+    cfg.scrollBarReleaseMs = 850;
+    cfg.scrollBarPeelOffPx = 150;
+    cfg.autoScrollBarDragEnabled = true;
+
+    smc::HabitLearner learner;
+    std::string json = smc::HabitLearner::serializeState(cfg, learner);
+    smc::AppConfig loaded;
+    smc::HabitLearner loadedLearner;
+    EXPECT(smc::HabitLearner::deserializeState(json, loaded, loadedLearner));
+    EXPECT(loaded.autoScrollBarDragEnabled == true);
+    EXPECT(loaded.scrollBarReleaseMs == 850);
+    EXPECT(loaded.scrollBarPeelOffPx == 150);
+
+    // Backward-compatible defaults when JSON omits v2.1 fields.
+    smc::AppConfig legacyCfg;
+    smc::HabitLearner legacyLearner;
+    EXPECT(smc::HabitLearner::deserializeState("{\"version\":1,\"config\":{\"dwellTimeMs\":700}}", legacyCfg, legacyLearner));
+    EXPECT(legacyCfg.dwellTimeMs == 700);
+    EXPECT(legacyCfg.autoScrollBarDragEnabled == true);
+    EXPECT(legacyCfg.scrollBarReleaseMs == 500);
+    EXPECT(legacyCfg.scrollBarPeelOffPx == 120);
+
+    smc::ContextKey thumbCtx("notepad.exe", "Edit", "Thumb");
+    smc::ContextKey barCtx("explorer.exe", "DirectUIHWND", "ScrollBar");
+    EXPECT(learner.predict(thumbCtx, cfg, false) == smc::PredictedAction::ScrollBarDrag);
+    EXPECT(learner.predict(barCtx, cfg, false) == smc::PredictedAction::ScrollBarDrag);
+
+    // Self process never auto-drags scrollbars.
+    EXPECT(learner.predict(thumbCtx, cfg, true) == smc::PredictedAction::SingleClick);
+
+    // ScrollBarDrag still applies when global clickMode is ForceSingle unless overridden or disabled.
+    cfg.clickMode = smc::ClickMode::ForceSingle;
+    EXPECT(learner.predict(thumbCtx, cfg, false) == smc::PredictedAction::ScrollBarDrag);
+
+    // Manual override beats auto scrollbar drag.
+    learner.setOverride(thumbCtx, smc::RuleOverride::ForceSingle);
+    EXPECT(learner.predict(thumbCtx, cfg, false) == smc::PredictedAction::SingleClick);
+    learner.setOverride(thumbCtx, smc::RuleOverride::Disabled);
+    EXPECT(learner.predict(thumbCtx, cfg, false) == smc::PredictedAction::None);
+
+    // Turning off autoScrollBarDragEnabled reverts ScrollBar back to normal prediction.
+    cfg.autoScrollBarDragEnabled = false;
+    EXPECT(learner.predict(barCtx, cfg, false) == smc::PredictedAction::SingleClick);
+}
+
+void testScrollBarDragEngineLifecycle() {
+    smc::AppConfig cfg;
+    cfg.dwellTimeMs = 400;
+    cfg.moveThresholdPx = 6;
+    cfg.scrollBarReleaseMs = 500;
+    cfg.scrollBarPeelOffPx = 120;
+    smc::HabitLearner learner;
+    smc::DwellEngine engine;
+    smc::ContextKey vBar("notepad.exe", "Notepad", "Thumb");
+
+    // 1. Vertical scrollbar grab using shared dwellTimeMs, then dwell release after scrollBarReleaseMs.
+    engine.onMouseMove(20, 0, 1000, 300, false, 1000, cfg);
+    EXPECT(engine.previewAction(1200, vBar, false, cfg, learner) == smc::PredictedAction::ScrollBarDrag);
+    auto grab = engine.pollDwellFire(1400, 50, 500, vBar, false, cfg, learner, false);
+    EXPECT(grab.has_value() && grab->action == smc::PredictedAction::ScrollBarDrag);
+    EXPECT(engine.isDragHolding());
+    EXPECT(engine.needsTimer());
+
+    // Synthetic LEFTDOWN arriving from OS must not disturb drag hold.
+    engine.onMouseButtonOrWheel(0x1, 0x0, false, true, 1000, 300, vBar, false, 1405, 50, 500, 4, 4, cfg, learner);
+    EXPECT(engine.isDragHolding());
+    EXPECT(engine.pollDragRelease(1410, cfg) == smc::DragReleaseReason::None);
+
+    // Dragging vertically resets idle release timer.
+    engine.onMouseMove(0, 80, 1000, 380, false, 1700, cfg);
+    EXPECT(engine.pollDragRelease(2000, cfg) == smc::DragReleaseReason::None);
+    EXPECT(std::abs(engine.getDragReleaseProgress(1950, cfg) - 0.5) < 1e-6);
+
+    // Small jitter within moveThresholdPx does not prevent release timeout.
+    engine.onMouseMove(2, 2, 1002, 382, false, 2050, cfg);
+    EXPECT(engine.pollDragRelease(2199, cfg) == smc::DragReleaseReason::None);
+    EXPECT(engine.pollDragRelease(2200, cfg) == smc::DragReleaseReason::DwellTimeout);
+    EXPECT(!engine.isDragHolding());
+    EXPECT(!engine.isDwellActive());
+    // Must not immediately start another click/grab without crossing move threshold.
+    EXPECT(!engine.pollDwellFire(3000, 52, 500, vBar, false, cfg, learner, false).has_value());
+
+    // 2. Lateral peel-off on vertical scrollbar (horizontal deviation > 120px).
+    engine.onMouseMove(20, 0, 1000, 300, false, 4000, cfg);
+    auto grab2 = engine.pollDwellFire(4400, 54, 500, vBar, false, cfg, learner, false);
+    EXPECT(grab2.has_value() && engine.isDragHolding());
+    engine.onMouseMove(100, 0, 1100, 300, false, 4500, cfg);
+    EXPECT(engine.pollDragRelease(4500, cfg) == smc::DragReleaseReason::None);
+    engine.onMouseMove(25, 0, 1125, 300, false, 4550, cfg);
+    EXPECT(engine.pollDragRelease(4550, cfg) == smc::DragReleaseReason::LateralPeelOff);
+    EXPECT(!engine.isDragHolding());
+
+    // 3. Horizontal scrollbar stays held during wide X movement, peels off on Y > 120px.
+    engine.onMouseMove(20, 0, 400, 800, false, 5000, cfg);
+    auto grab3 = engine.pollDwellFire(5400, 55, 500, vBar, false, cfg, learner, true);
+    EXPECT(grab3.has_value() && engine.isDragHolding());
+    engine.onMouseMove(250, 0, 650, 800, false, 5500, cfg);
+    EXPECT(engine.pollDragRelease(5500, cfg) == smc::DragReleaseReason::None);
+    engine.onMouseMove(0, 130, 650, 930, false, 5600, cfg);
+    EXPECT(engine.pollDragRelease(5600, cfg) == smc::DragReleaseReason::LateralPeelOff);
+
+    // 4. Real mouse button press cancels drag without recording Signal A/B observations.
+    engine.onMouseMove(20, 0, 1000, 300, false, 6000, cfg);
+    (void)engine.pollDwellFire(6400, 56, 500, vBar, false, cfg, learner, false);
+    EXPECT(engine.isDragHolding());
+    engine.onMouseButtonOrWheel(0x1, 0x0, false, false, 1000, 300, vBar, false, 6500, 56, 500, 4, 4, cfg, learner);
+    engine.onMouseButtonOrWheel(0x0, 0x1, false, false, 1000, 300, vBar, false, 6520, 56, 500, 4, 4, cfg, learner);
+    EXPECT(engine.pollDragRelease(6520, cfg) == smc::DragReleaseReason::Cancelled);
+    EXPECT(!engine.isDragHolding());
+    EXPECT(!engine.hasPendingManualClick());
+    EXPECT(learner.findRule(vBar) == nullptr);
+
+    // 5. Modifier held cancels drag cleanly.
+    engine.onMouseMove(20, 0, 1000, 300, false, 7000, cfg);
+    (void)engine.pollDwellFire(7400, 57, 500, vBar, false, cfg, learner, false);
+    EXPECT(engine.isDragHolding());
+    engine.onMouseMove(1, 0, 1001, 300, true, 7500, cfg);
+    EXPECT(engine.pollDragRelease(7500, cfg) == smc::DragReleaseReason::Cancelled);
+    EXPECT(!engine.isDragHolding());
+}
+
 }  // namespace
 
 int main() {
@@ -299,6 +432,8 @@ int main() {
     testSignalBManualCorrectionAfterAutoSingle();
     testSignalCPainFreeDoubleDwellAndPreview();
     testSelfProcessNeverLearnsOrDoubleDwells();
+    testScrollBarConfigAndPrediction();
+    testScrollBarDragEngineLifecycle();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return (g_failed == 0) ? 0 : 1;

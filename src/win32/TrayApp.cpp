@@ -39,8 +39,9 @@ enum MenuId : UINT {
     IDM_MODE_SINGLE = 2003,
     IDM_MODE_DOUBLE = 2004,
     IDM_TOGGLE_LEARNING = 2005,
-    IDM_SETTINGS = 2006,
-    IDM_EXIT = 2007,
+    IDM_TOGGLE_SCROLL_DRAG = 2006,
+    IDM_SETTINGS = 2007,
+    IDM_EXIT = 2008,
 };
 
 int64_t monotonicMs() {
@@ -136,6 +137,7 @@ int TrayApp::run() {
 }
 
 void TrayApp::shutdown() {
+    releaseScrollBarDrag();
     if (hwnd_) {
         KillTimer(hwnd_, kTimerTickId);
         KillTimer(hwnd_, kTimerSecondClickId);
@@ -320,6 +322,8 @@ void TrayApp::showTrayMenu() {
 
     AppendMenuW(menu, MF_STRING | (config_.learningEnabled ? MF_CHECKED : 0),
                 IDM_TOGGLE_LEARNING, L"啟用習慣學習紀錄");
+    AppendMenuW(menu, MF_STRING | (config_.autoScrollBarDragEnabled ? MF_CHECKED : 0),
+                IDM_TOGGLE_SCROLL_DRAG, L"移到捲軸自動按住拖曳");
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"設定...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"結束程式");
@@ -355,8 +359,37 @@ void TrayApp::sendLeftClickPair() {
     SendInput(2, inputs, sizeof(INPUT));
 }
 
+void TrayApp::sendLeftDown() {
+    INPUT input = {};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    input.mi.dwExtraInfo = kSyntheticExtraInfo;
+    syntheticGuardUntilMs_ = monotonicMs() + 60;
+    SendInput(1, &input, sizeof(INPUT));
+}
+
+void TrayApp::sendLeftUp() {
+    INPUT input = {};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    input.mi.dwExtraInfo = kSyntheticExtraInfo;
+    syntheticGuardUntilMs_ = monotonicMs() + 60;
+    SendInput(1, &input, sizeof(INPUT));
+}
+
+void TrayApp::releaseScrollBarDrag() {
+    if (engine_.cancelDragHold()) {
+        sendLeftUp();
+        ring_.hide();
+    }
+}
+
 void TrayApp::injectAction(PredictedAction action) {
     if (action == PredictedAction::None) return;
+    if (action == PredictedAction::ScrollBarDrag) {
+        sendLeftDown();
+        return;
+    }
     sendLeftClickPair();
     if (action == PredictedAction::DoubleClick) {
         pendingSecondClick_ = true;
@@ -423,7 +456,15 @@ void TrayApp::handleRawInput(LPARAM lParam) {
         bool modsHeld = areModifiersHeld();
         engine_.onMouseMove(static_cast<int>(dx), static_cast<int>(dy),
                             pt.x, pt.y, modsHeld, nowMs, config_);
-        if (engine_.isDwellActive()) {
+        if (engine_.isDragHolding()) {
+            DragReleaseReason rel = engine_.pollDragRelease(nowMs, config_);
+            if (rel != DragReleaseReason::None) {
+                sendLeftUp();
+                ring_.hide();
+            } else if (config_.showProgressRing) {
+                ring_.updateDragHold(pt, engine_.getDragReleaseProgress(nowMs, config_));
+            }
+        } else if (engine_.isDwellActive()) {
             probe_.requestAsyncProbe(pt);
         } else {
             ring_.hide();
@@ -439,7 +480,7 @@ void TrayApp::handleRawInput(LPARAM lParam) {
         }
 
         ProbeResult pr;
-        if (!isSynthetic && !isWheel && (downMask & 0x1u) != 0) {
+        if (!isSynthetic && !isWheel && (downMask & 0x1u) != 0 && !engine_.isDragHolding()) {
             pr = probe_.getCachedResult(pt, 20);
             if (!pr.valid) {
                 pr = UiContextProbe::probeWindowOnly(pt);
@@ -449,6 +490,7 @@ void TrayApp::handleRawInput(LPARAM lParam) {
             }
         }
 
+        bool wasHolding = engine_.isDragHolding();
         engine_.onMouseButtonOrWheel(
             downMask, upMask, isWheel, isSynthetic,
             pt.x, pt.y, pr.context, pr.isSelfProcess,
@@ -457,11 +499,17 @@ void TrayApp::handleRawInput(LPARAM lParam) {
             GetSystemMetrics(SM_CXDOUBLECLK),
             GetSystemMetrics(SM_CYDOUBLECLK),
             config_, learner_);
-        if (!isSynthetic && !isWheel && !pr.isSelfProcess && (downMask & 0x1u) != 0) {
+        if (wasHolding && engine_.pollDragRelease(nowMs, config_) != DragReleaseReason::None) {
+            sendLeftUp();
+            ring_.hide();
+        }
+        if (!isSynthetic && !isWheel && !wasHolding && !pr.isSelfProcess && (downMask & 0x1u) != 0) {
             rulesDirty_ = true;
         }
 
-        ring_.hide();
+        if (!engine_.isDragHolding()) {
+            ring_.hide();
+        }
         ensureTickTimer();
     }
 }
@@ -472,6 +520,25 @@ void TrayApp::handleTickTimer() {
     int64_t nowMs = monotonicMs();
     int64_t nowSec = epochSec();
     int sysDblMs = static_cast<int>(GetDoubleClickTime());
+
+    if (engine_.isDragHolding()) {
+        if (areModifiersHeld() || (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+            releaseScrollBarDrag();
+            ensureTickTimer();
+            return;
+        }
+        DragReleaseReason rel = engine_.pollDragRelease(nowMs, config_);
+        if (rel != DragReleaseReason::None) {
+            sendLeftUp();
+            ring_.hide();
+        } else if (config_.showProgressRing) {
+            ring_.updateDragHold(pt, engine_.getDragReleaseProgress(nowMs, config_));
+        } else {
+            ring_.hide();
+        }
+        ensureTickTimer();
+        return;
+    }
 
     if (areModifiersHeld() && engine_.isDwellActive()) {
         engine_.cancelDwell();
@@ -497,13 +564,24 @@ void TrayApp::handleTickTimer() {
             ring_.hide();
         }
 
-        auto fire = engine_.pollDwellFire(nowMs, nowSec, sysDblMs, pr.context, pr.isSelfProcess, config_, learner_);
+        auto fire = engine_.pollDwellFire(
+            nowMs, nowSec, sysDblMs, pr.context, pr.isSelfProcess,
+            config_, learner_, pr.isHorizontalScrollBar);
         if (fire.has_value()) {
-            ring_.hide();
-            if (fire->triggeredByDoubleDwell) {
-                rulesDirty_ = true;
+            if (fire->action == PredictedAction::ScrollBarDrag) {
+                injectAction(fire->action);
+                if (config_.showProgressRing) {
+                    ring_.updateDragHold(pt, 0.0);
+                } else {
+                    ring_.hide();
+                }
+            } else {
+                ring_.hide();
+                if (fire->triggeredByDoubleDwell) {
+                    rulesDirty_ = true;
+                }
+                injectAction(fire->action);
             }
-            injectAction(fire->action);
         }
     } else {
         ring_.hide();
@@ -530,6 +608,7 @@ void TrayApp::saveStateIfDirty(bool force) {
 }
 
 void TrayApp::toggleEnabled() {
+    releaseScrollBarDrag();
     config_.enabled = !config_.enabled;
     engine_.cancelDwell();
     ring_.hide();
@@ -540,6 +619,7 @@ void TrayApp::toggleEnabled() {
 }
 
 void TrayApp::openSettings() {
+    releaseScrollBarDrag();
     SettingsCallbacks cb;
     cb.onApply = [this](const AppConfig& newCfg, const HabitLearner& newLearner) {
         applySettings(newCfg, newLearner);
@@ -550,6 +630,7 @@ void TrayApp::openSettings() {
 }
 
 void TrayApp::applySettings(const AppConfig& newCfg, const HabitLearner& newLearner) {
+    releaseScrollBarDrag();
     bool prevStartup = config_.startWithWindows;
     int prevHotkey = config_.pauseHotkeyVk;
 
@@ -651,10 +732,19 @@ LRESULT TrayApp::handleMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
                     rulesDirty_ = true;
                     saveStateIfDirty(true);
                     return 0;
+                case IDM_TOGGLE_SCROLL_DRAG:
+                    if (config_.autoScrollBarDragEnabled) {
+                        releaseScrollBarDrag();
+                    }
+                    config_.autoScrollBarDragEnabled = !config_.autoScrollBarDragEnabled;
+                    rulesDirty_ = true;
+                    saveStateIfDirty(true);
+                    return 0;
                 case IDM_SETTINGS:
                     openSettings();
                     return 0;
                 case IDM_EXIT:
+                    releaseScrollBarDrag();
                     PostQuitMessage(0);
                     return 0;
                 default:

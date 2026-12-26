@@ -31,6 +31,8 @@ enum ControlId : int {
     IDC_CHK_LEARNING = 1108,
     IDC_CHK_STARTUP = 1109,
     IDC_EDT_BLACKLIST = 1110,
+    IDC_CHK_SCROLL_DRAG = 1111,
+    IDC_TRK_SCROLL_RELEASE = 1112,
 
     IDC_EDT_MIN_SAMPLES = 1201,
     IDC_EDT_CONFIDENCE = 1202,
@@ -67,10 +69,11 @@ std::wstring overrideLabel(RuleOverride mode) {
 
 std::wstring predictedLabel(PredictedAction action) {
     switch (action) {
-        case PredictedAction::SingleClick: return L"單擊";
-        case PredictedAction::DoubleClick: return L"雙擊";
-        case PredictedAction::None:        return L"停用";
-        default:                           return L"單擊";
+        case PredictedAction::SingleClick:   return L"單擊";
+        case PredictedAction::DoubleClick:   return L"雙擊";
+        case PredictedAction::ScrollBarDrag: return L"捲軸拖曳";
+        case PredictedAction::None:          return L"停用";
+        default:                             return L"單擊";
     }
 }
 
@@ -135,7 +138,7 @@ void SettingsDialog::show(HINSTANCE hInstance,
     }
 
     int winW = sc(660);
-    int winH = sc(540);
+    int winH = sc(624);
     int screenW = GetSystemMetrics(SM_CXSCREEN);
     int screenH = GetSystemMetrics(SM_CYSCREEN);
     int posX = std::max(0, (screenW - winW) / 2);
@@ -204,7 +207,7 @@ HWND SettingsDialog::createCtrl(const wchar_t* cls,
 }
 
 void SettingsDialog::createControls(HWND hWnd) {
-    tab_ = createCtrl(WC_TABCONTROLW, L"", WS_TABSTOP | WS_CLIPSIBLINGS, 0, 12, 10, 636, 480, IDC_TAB, hWnd);
+    tab_ = createCtrl(WC_TABCONTROLW, L"", WS_TABSTOP | WS_CLIPSIBLINGS, 0, 12, 10, 636, 564, IDC_TAB, hWnd);
 
     TCITEMW tie = {};
     tie.mask = TCIF_TEXT;
@@ -216,9 +219,9 @@ void SettingsDialog::createControls(HWND hWnd) {
     SendMessageW(tab_, TCM_INSERTITEMW, 1, reinterpret_cast<LPARAM>(&tie));
 
     // Bottom dialog buttons
-    btnOk_ = createCtrl(L"BUTTON", L"確定", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 388, 500, 80, 30, IDC_OK, hWnd);
-    btnCancel_ = createCtrl(L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 0, 478, 500, 80, 30, IDC_CANCEL, hWnd);
-    btnApply_ = createCtrl(L"BUTTON", L"套用", BS_PUSHBUTTON | WS_TABSTOP, 0, 568, 500, 80, 30, IDC_APPLY, hWnd);
+    btnOk_ = createCtrl(L"BUTTON", L"確定", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 388, 584, 80, 30, IDC_OK, hWnd);
+    btnCancel_ = createCtrl(L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 0, 478, 584, 80, 30, IDC_CANCEL, hWnd);
+    btnApply_ = createCtrl(L"BUTTON", L"套用", BS_PUSHBUTTON | WS_TABSTOP, 0, 568, 584, 80, 30, IDC_APPLY, hWnd);
 
     // -------------------- Tab 1: Basic Settings --------------------
     auto addT1 = [&](HWND c) { if (c) tab1Controls_.push_back(c); return c; };
@@ -227,50 +230,64 @@ void SettingsDialog::createControls(HWND hWnd) {
                                    BS_AUTOCHECKBOX | WS_TABSTOP, 0, 30, 48, 500, 24, IDC_CHK_ENABLED, hWnd));
     if (boldFont_) SendMessageW(chkEnabled_, WM_SETFONT, reinterpret_cast<WPARAM>(boldFont_), TRUE);
 
-    addT1(createCtrl(L"STATIC", L"停頓觸發秒數：", 0, 0, 30, 88, 130, 22, 0, hWnd));
+    addT1(createCtrl(L"STATIC", L"停頓觸發秒數：", 0, 0, 30, 86, 130, 22, 0, hWnd));
     trkDwell_ = addT1(createCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP,
-                                 0, 162, 82, 370, 32, IDC_TRK_DWELL, hWnd));
+                                 0, 162, 80, 370, 32, IDC_TRK_DWELL, hWnd));
     SendMessageW(trkDwell_, TBM_SETRANGE, TRUE, MAKELONG(3, 60));  // 0.15s .. 3.00s in 0.05s steps
     SendMessageW(trkDwell_, TBM_SETTICFREQ, 5, 0);
     SendMessageW(trkDwell_, TBM_SETPAGESIZE, 0, 2);
-    lblDwellVal_ = addT1(createCtrl(L"STATIC", L"0.60 秒", SS_RIGHT, 0, 540, 88, 84, 22, 0, hWnd));
+    lblDwellVal_ = addT1(createCtrl(L"STATIC", L"0.60 秒", SS_RIGHT, 0, 540, 86, 84, 22, 0, hWnd));
     if (boldFont_) SendMessageW(lblDwellVal_, WM_SETFONT, reinterpret_cast<WPARAM>(boldFont_), TRUE);
-    addT1(createCtrl(L"STATIC", L"範圍：0.15 秒（極快）～ 3.00 秒（較慢），步進 0.05 秒", 0, 0, 164, 114, 420, 18, 0, hWnd));
+    addT1(createCtrl(L"STATIC", L"範圍：0.15 秒（極快）～ 3.00 秒（較慢），步進 0.05 秒（捲軸抓起共用此秒數）", 0, 0, 164, 112, 460, 18, 0, hWnd));
 
-    addT1(createCtrl(L"STATIC", L"防抖移動門檻：", 0, 0, 30, 148, 130, 22, 0, hWnd));
+    addT1(createCtrl(L"STATIC", L"防抖移動門檻：", 0, 0, 30, 144, 130, 22, 0, hWnd));
     trkThreshold_ = addT1(createCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP,
-                                     0, 162, 142, 370, 32, IDC_TRK_THRESHOLD, hWnd));
+                                     0, 162, 138, 370, 32, IDC_TRK_THRESHOLD, hWnd));
     SendMessageW(trkThreshold_, TBM_SETRANGE, TRUE, MAKELONG(2, 40));
     SendMessageW(trkThreshold_, TBM_SETTICFREQ, 4, 0);
-    lblThresholdVal_ = addT1(createCtrl(L"STATIC", L"6 px", SS_RIGHT, 0, 540, 148, 84, 22, 0, hWnd));
+    lblThresholdVal_ = addT1(createCtrl(L"STATIC", L"6 px", SS_RIGHT, 0, 540, 144, 84, 22, 0, hWnd));
     if (boldFont_) SendMessageW(lblThresholdVal_, WM_SETFONT, reinterpret_cast<WPARAM>(boldFont_), TRUE);
 
-    addT1(createCtrl(L"STATIC", L"點擊模式：", 0, 0, 30, 192, 130, 22, 0, hWnd));
+    addT1(createCtrl(L"STATIC", L"點擊模式：", 0, 0, 30, 188, 130, 22, 0, hWnd));
     cmbMode_ = addT1(createCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                                0, 164, 188, 300, 120, IDC_CMB_MODE, hWnd));
+                                0, 164, 184, 300, 120, IDC_CMB_MODE, hWnd));
     SendMessageW(cmbMode_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"智慧習慣判斷（自動單擊／雙擊）"));
     SendMessageW(cmbMode_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"一律單擊（僅左鍵單擊）"));
     SendMessageW(cmbMode_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"一律雙擊（僅左鍵雙擊）"));
 
-    chkRing_ = addT1(createCtrl(L"BUTTON", L"游標旁顯示倒數進度環（藍色＝單擊，橘色雙環＝雙擊）",
-                                BS_AUTOCHECKBOX | WS_TABSTOP, 0, 30, 232, 580, 24, IDC_CHK_RING, hWnd));
+    chkRing_ = addT1(createCtrl(L"BUTTON", L"游標旁顯示倒數進度環（藍＝單擊／橘＝雙擊／綠＝捲軸拖曳）",
+                                BS_AUTOCHECKBOX | WS_TABSTOP, 0, 30, 226, 595, 24, IDC_CHK_RING, hWnd));
+    chkScrollDrag_ = addT1(createCtrl(L"BUTTON", L"移到捲軸自動按住拖曳（共用停頓秒數，綠色進度環）",
+                                      BS_AUTOCHECKBOX | WS_TABSTOP, 0, 30, 256, 595, 24, IDC_CHK_SCROLL_DRAG, hWnd));
+
+    addT1(createCtrl(L"STATIC", L"離開捲軸放開秒數：", 0, 0, 48, 290, 130, 22, 0, hWnd));
+    trkScrollRelease_ = addT1(createCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP,
+                                         0, 180, 284, 352, 32, IDC_TRK_SCROLL_RELEASE, hWnd));
+    SendMessageW(trkScrollRelease_, TBM_SETRANGE, TRUE, MAKELONG(3, 60));  // 0.15s .. 3.00s in 0.05s steps
+    SendMessageW(trkScrollRelease_, TBM_SETTICFREQ, 5, 0);
+    SendMessageW(trkScrollRelease_, TBM_SETPAGESIZE, 0, 2);
+    lblScrollReleaseVal_ = addT1(createCtrl(L"STATIC", L"0.50 秒", SS_RIGHT, 0, 540, 290, 84, 22, 0, hWnd));
+    if (boldFont_) SendMessageW(lblScrollReleaseVal_, WM_SETFONT, reinterpret_cast<WPARAM>(boldFont_), TRUE);
+    addT1(createCtrl(L"STATIC", L"拖曳中停住此秒數自動放開，或橫向拉離 120px／按 Esc 立即放開",
+                     0, 0, 182, 316, 442, 18, 0, hWnd));
+
     chkDoubleDwell_ = addT1(createCtrl(L"BUTTON", L"免按鍵二次停頓自動補雙擊（2.5 秒內微移再停同處即雙擊並學習）",
-                                       BS_AUTOCHECKBOX | WS_TABSTOP, 0, 30, 262, 595, 24, IDC_CHK_DOUBLE_DWELL, hWnd));
+                                       BS_AUTOCHECKBOX | WS_TABSTOP, 0, 30, 346, 595, 24, IDC_CHK_DOUBLE_DWELL, hWnd));
     chkExplorerDefault_ = addT1(createCtrl(L"BUTTON", L"桌面與檔案總管清單項目預設為雙擊（冷啟動預設）",
-                                           BS_AUTOCHECKBOX | WS_TABSTOP, 0, 30, 292, 580, 24, IDC_CHK_EXPLORER_DEFAULT, hWnd));
+                                           BS_AUTOCHECKBOX | WS_TABSTOP, 0, 30, 376, 580, 24, IDC_CHK_EXPLORER_DEFAULT, hWnd));
     chkLearning_ = addT1(createCtrl(L"BUTTON", L"啟用使用者習慣學習（觀察手動點擊／補點／二次停頓）",
-                                    BS_AUTOCHECKBOX | WS_TABSTOP, 0, 30, 322, 580, 24, IDC_CHK_LEARNING, hWnd));
+                                    BS_AUTOCHECKBOX | WS_TABSTOP, 0, 30, 406, 580, 24, IDC_CHK_LEARNING, hWnd));
     chkStartup_ = addT1(createCtrl(L"BUTTON", L"Windows 開機時自動啟動",
-                                   BS_AUTOCHECKBOX | WS_TABSTOP, 0, 30, 352, 580, 24, IDC_CHK_STARTUP, hWnd));
+                                   BS_AUTOCHECKBOX | WS_TABSTOP, 0, 30, 436, 580, 24, IDC_CHK_STARTUP, hWnd));
 
     addT1(createCtrl(L"STATIC", L"停用程式黑名單（以逗號分隔，例如 game.exe, photopea.exe）：",
-                     0, 0, 30, 388, 590, 20, 0, hWnd));
+                     0, 0, 30, 472, 590, 20, 0, hWnd));
     edtBlacklist_ = addT1(createCtrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP,
-                                     WS_EX_CLIENTEDGE, 30, 410, 594, 26, IDC_EDT_BLACKLIST, hWnd));
+                                     WS_EX_CLIENTEDGE, 30, 494, 594, 26, IDC_EDT_BLACKLIST, hWnd));
 
     lblHotkeyHint_ = addT1(createCtrl(L"STATIC", L"全域暫停／恢復快捷鍵：F8　（按住 Ctrl / Shift / Alt 時也會暫停倒數）",
-                                      0, 0, 30, 444, 594, 18, 0, hWnd));
-    lblStoragePath_ = addT1(createCtrl(L"STATIC", L"", SS_PATHELLIPSIS, 0, 30, 464, 594, 18, 0, hWnd));
+                                      0, 0, 30, 528, 594, 18, 0, hWnd));
+    lblStoragePath_ = addT1(createCtrl(L"STATIC", L"", SS_PATHELLIPSIS, 0, 30, 548, 594, 18, 0, hWnd));
 
     // -------------------- Tab 2: Habit Rules Management --------------------
     auto addT2 = [&](HWND c) { if (c) tab2Controls_.push_back(c); return c; };
@@ -286,7 +303,7 @@ void SettingsDialog::createControls(HWND hWnd) {
 
     lstRules_ = addT2(createCtrl(WC_LISTVIEWW, L"",
                                  LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
-                                 WS_EX_CLIENTEDGE, 28, 82, 602, 314, IDC_LST_RULES, hWnd));
+                                 WS_EX_CLIENTEDGE, 28, 82, 602, 398, IDC_LST_RULES, hWnd));
     ListView_SetExtendedListViewStyle(lstRules_, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
 
     struct ColDef { const wchar_t* title; int width; int fmt; };
@@ -308,15 +325,15 @@ void SettingsDialog::createControls(HWND hWnd) {
         SendMessageW(lstRules_, LVM_INSERTCOLUMNW, i, reinterpret_cast<LPARAM>(&lvc));
     }
 
-    btnRuleAuto_    = addT2(createCtrl(L"BUTTON", L"設為自動", BS_PUSHBUTTON | WS_TABSTOP, 0,  28, 408, 92, 28, IDC_BTN_RULE_AUTO, hWnd));
-    btnRuleSingle_  = addT2(createCtrl(L"BUTTON", L"強制單擊", BS_PUSHBUTTON | WS_TABSTOP, 0, 128, 408, 92, 28, IDC_BTN_RULE_SINGLE, hWnd));
-    btnRuleDouble_  = addT2(createCtrl(L"BUTTON", L"強制雙擊", BS_PUSHBUTTON | WS_TABSTOP, 0, 228, 408, 92, 28, IDC_BTN_RULE_DOUBLE, hWnd));
-    btnRuleDisable_ = addT2(createCtrl(L"BUTTON", L"停用此區", BS_PUSHBUTTON | WS_TABSTOP, 0, 328, 408, 92, 28, IDC_BTN_RULE_DISABLE, hWnd));
-    btnRuleDelete_  = addT2(createCtrl(L"BUTTON", L"刪除選取", BS_PUSHBUTTON | WS_TABSTOP, 0, 428, 408, 92, 28, IDC_BTN_RULE_DELETE, hWnd));
-    btnRuleClear_   = addT2(createCtrl(L"BUTTON", L"全部清空", BS_PUSHBUTTON | WS_TABSTOP, 0, 538, 408, 92, 28, IDC_BTN_RULE_CLEAR, hWnd));
+    btnRuleAuto_    = addT2(createCtrl(L"BUTTON", L"設為自動", BS_PUSHBUTTON | WS_TABSTOP, 0,  28, 492, 92, 28, IDC_BTN_RULE_AUTO, hWnd));
+    btnRuleSingle_  = addT2(createCtrl(L"BUTTON", L"強制單擊", BS_PUSHBUTTON | WS_TABSTOP, 0, 128, 492, 92, 28, IDC_BTN_RULE_SINGLE, hWnd));
+    btnRuleDouble_  = addT2(createCtrl(L"BUTTON", L"強制雙擊", BS_PUSHBUTTON | WS_TABSTOP, 0, 228, 492, 92, 28, IDC_BTN_RULE_DOUBLE, hWnd));
+    btnRuleDisable_ = addT2(createCtrl(L"BUTTON", L"停用此區", BS_PUSHBUTTON | WS_TABSTOP, 0, 328, 492, 92, 28, IDC_BTN_RULE_DISABLE, hWnd));
+    btnRuleDelete_  = addT2(createCtrl(L"BUTTON", L"刪除選取", BS_PUSHBUTTON | WS_TABSTOP, 0, 428, 492, 92, 28, IDC_BTN_RULE_DELETE, hWnd));
+    btnRuleClear_   = addT2(createCtrl(L"BUTTON", L"全部清空", BS_PUSHBUTTON | WS_TABSTOP, 0, 538, 492, 92, 28, IDC_BTN_RULE_CLEAR, hWnd));
 
     lblLastContext_ = addT2(createCtrl(L"STATIC", L"最近偵測情境：（尚未偵測）",
-                                       SS_PATHELLIPSIS, 0, 28, 450, 602, 22, 0, hWnd));
+                                       SS_PATHELLIPSIS, 0, 28, 534, 602, 22, 0, hWnd));
 
     switchTab(0);
 }
@@ -344,6 +361,12 @@ void SettingsDialog::loadFromState() {
     SendMessageW(cmbMode_, CB_SETCURSEL, static_cast<int>(workingCfg_.clickMode), 0);
 
     SendMessageW(chkRing_, BM_SETCHECK, workingCfg_.showProgressRing ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(chkScrollDrag_, BM_SETCHECK, workingCfg_.autoScrollBarDragEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    int relPos = std::clamp((workingCfg_.scrollBarReleaseMs + 25) / 50, 3, 60);
+    SendMessageW(trkScrollRelease_, TBM_SETPOS, TRUE, relPos);
+    EnableWindow(trkScrollRelease_, workingCfg_.autoScrollBarDragEnabled ? TRUE : FALSE);
+    EnableWindow(lblScrollReleaseVal_, workingCfg_.autoScrollBarDragEnabled ? TRUE : FALSE);
+
     SendMessageW(chkDoubleDwell_, BM_SETCHECK, workingCfg_.painFreeDoubleDwellEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(chkExplorerDefault_, BM_SETCHECK, workingCfg_.desktopExplorerDefaultDouble ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(chkLearning_, BM_SETCHECK, workingCfg_.learningEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -375,6 +398,10 @@ void SettingsDialog::updateSliderLabels() {
     int thPos = static_cast<int>(SendMessageW(trkThreshold_, TBM_GETPOS, 0, 0));
     std::wstring thText = std::to_wstring(thPos) + L" px";
     SetWindowTextW(lblThresholdVal_, thText.c_str());
+
+    int relPos = static_cast<int>(SendMessageW(trkScrollRelease_, TBM_GETPOS, 0, 0));
+    std::wstring relText = formatFixed2((relPos * 50) / 1000.0) + L" 秒";
+    SetWindowTextW(lblScrollReleaseVal_, relText.c_str());
 }
 
 void SettingsDialog::readControlsToWorking() {
@@ -389,6 +416,9 @@ void SettingsDialog::readControlsToWorking() {
     }
 
     workingCfg_.showProgressRing = (SendMessageW(chkRing_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    workingCfg_.autoScrollBarDragEnabled = (SendMessageW(chkScrollDrag_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    int relPos = static_cast<int>(SendMessageW(trkScrollRelease_, TBM_GETPOS, 0, 0));
+    workingCfg_.scrollBarReleaseMs = relPos * 50;
     workingCfg_.painFreeDoubleDwellEnabled = (SendMessageW(chkDoubleDwell_, BM_GETCHECK, 0, 0) == BST_CHECKED);
     workingCfg_.desktopExplorerDefaultDouble = (SendMessageW(chkExplorerDefault_, BM_GETCHECK, 0, 0) == BST_CHECKED);
     workingCfg_.learningEnabled = (SendMessageW(chkLearning_, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -537,7 +567,8 @@ LRESULT SettingsDialog::handleMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_HSCROLL:
             if (reinterpret_cast<HWND>(lParam) == trkDwell_ ||
-                reinterpret_cast<HWND>(lParam) == trkThreshold_) {
+                reinterpret_cast<HWND>(lParam) == trkThreshold_ ||
+                reinterpret_cast<HWND>(lParam) == trkScrollRelease_) {
                 updateSliderLabels();
             }
             return 0;
@@ -557,6 +588,12 @@ LRESULT SettingsDialog::handleMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                 case IDC_OK:               applyChanges(true); return 0;
                 case IDC_APPLY:            applyChanges(false); return 0;
                 case IDC_CANCEL:           close(); return 0;
+                case IDC_CHK_SCROLL_DRAG: {
+                    BOOL en = (SendMessageW(chkScrollDrag_, BM_GETCHECK, 0, 0) == BST_CHECKED) ? TRUE : FALSE;
+                    EnableWindow(trkScrollRelease_, en);
+                    EnableWindow(lblScrollReleaseVal_, en);
+                    return 0;
+                }
                 case IDC_BTN_RULE_AUTO:    setSelectedRuleOverride(RuleOverride::Auto); return 0;
                 case IDC_BTN_RULE_SINGLE:  setSelectedRuleOverride(RuleOverride::ForceSingle); return 0;
                 case IDC_BTN_RULE_DOUBLE:  setSelectedRuleOverride(RuleOverride::ForceDouble); return 0;

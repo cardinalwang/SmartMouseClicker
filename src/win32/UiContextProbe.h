@@ -20,6 +20,7 @@ namespace smc::win32 {
 struct ProbeResult {
     ContextKey context;
     bool isSelfProcess = false;
+    bool isHorizontalScrollBar = false;
     int x = 0;
     int y = 0;
     int64_t timestampMs = 0;

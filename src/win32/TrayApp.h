@@ -46,6 +46,9 @@ private:
     void handleTickTimer();
     void handleDoubleClickSecondTap();
     void sendLeftClickPair();
+    void sendLeftDown();
+    void sendLeftUp();
+    void releaseScrollBarDrag();
     void injectAction(PredictedAction action);
     void ensureTickTimer();
     void saveStateIfDirty(bool force = false);

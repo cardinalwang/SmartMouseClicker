@@ -225,6 +225,16 @@ void UiContextProbe::workerLoop() {
                 CONTROLTYPEID ctrlType = 0;
                 if (SUCCEEDED(elem->get_CurrentControlType(&ctrlType))) {
                     res.context.controlType = controlTypeToString(static_cast<long>(ctrlType));
+                    if (ctrlType == UIA_ThumbControlTypeId || ctrlType == UIA_ScrollBarControlTypeId) {
+                        RECT br = {};
+                        if (SUCCEEDED(elem->get_CurrentBoundingRectangle(&br))) {
+                            long w = br.right - br.left;
+                            long h = br.bottom - br.top;
+                            if (w > 0 && h > 0 && (w * 2 > h * 3)) {
+                                res.isHorizontalScrollBar = true;
+                            }
+                        }
+                    }
                 }
                 int pidVal = 0;
                 if (SUCCEEDED(elem->get_CurrentProcessId(&pidVal)) && pidVal > 0) {
@@ -245,6 +255,25 @@ void UiContextProbe::workerLoop() {
                 }
                 elem->Release();
                 res.valid = res.context.isValid();
+            }
+        }
+        // Classic Win32 non-client scrollbar fallback (safe off the UI thread with timeout).
+        if (!res.isSelfProcess &&
+            res.context.controlType != "Thumb" &&
+            res.context.controlType != "ScrollBar" &&
+            res.context.controlType != "Button") {
+            HWND hwnd = WindowFromPoint(pt);
+            DWORD_PTR hit = 0;
+            if (hwnd &&
+                SendMessageTimeoutW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y),
+                                    SMTO_ABORTIFHUNG, 30, &hit) != 0) {
+                if (hit == HTVSCROLL) {
+                    res.context.controlType = "ScrollBar";
+                    res.isHorizontalScrollBar = false;
+                } else if (hit == HTHSCROLL) {
+                    res.context.controlType = "ScrollBar";
+                    res.isHorizontalScrollBar = true;
+                }
             }
         }
         res.timestampMs = monotonicMs();

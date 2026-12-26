@@ -93,6 +93,9 @@ private:
     HWND lblThresholdVal_ = nullptr;
     HWND cmbMode_ = nullptr;
     HWND chkRing_ = nullptr;
+    HWND chkScrollDrag_ = nullptr;
+    HWND trkScrollRelease_ = nullptr;
+    HWND lblScrollReleaseVal_ = nullptr;
     HWND chkDoubleDwell_ = nullptr;
     HWND chkExplorerDefault_ = nullptr;
     HWND chkLearning_ = nullptr;

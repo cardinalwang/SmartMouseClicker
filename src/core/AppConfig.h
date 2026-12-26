@@ -79,6 +79,9 @@ struct AppConfig {
     double ewmaDecay = 0.90;
     int pauseHotkeyVk = 0x77;  // VK_F8
     bool startWithWindows = false;
+    bool autoScrollBarDragEnabled = true;
+    int scrollBarReleaseMs = 500;
+    int scrollBarPeelOffPx = 120;
     std::vector<std::string> blacklistedProcesses;
 
     void clamp() {
@@ -90,6 +93,8 @@ struct AppConfig {
         doubleClickConfidencePercent = std::clamp(doubleClickConfidencePercent, 50, 95);
         ewmaDecay = std::clamp(ewmaDecay, 0.50, 0.99);
         if (pauseHotkeyVk <= 0 || pauseHotkeyVk > 0xFF) pauseHotkeyVk = 0x77;
+        scrollBarReleaseMs = std::clamp(scrollBarReleaseMs, 150, 3000);
+        scrollBarPeelOffPx = std::clamp(scrollBarPeelOffPx, 40, 400);
 
         std::vector<std::string> normalized;
         for (const auto& p : blacklistedProcesses) {
@@ -124,6 +129,9 @@ struct AppConfig {
         obj["ewmaDecay"] = ewmaDecay;
         obj["pauseHotkeyVk"] = pauseHotkeyVk;
         obj["startWithWindows"] = startWithWindows;
+        obj["autoScrollBarDragEnabled"] = autoScrollBarDragEnabled;
+        obj["scrollBarReleaseMs"] = scrollBarReleaseMs;
+        obj["scrollBarPeelOffPx"] = scrollBarPeelOffPx;
 
         JsonValue::Array bl;
         for (const auto& p : blacklistedProcesses) {
@@ -158,6 +166,15 @@ struct AppConfig {
         if (const auto* v = j.get("ewmaDecay")) cfg.ewmaDecay = v->asNumber(cfg.ewmaDecay);
         if (const auto* v = j.get("pauseHotkeyVk")) cfg.pauseHotkeyVk = v->asInt(cfg.pauseHotkeyVk);
         if (const auto* v = j.get("startWithWindows")) cfg.startWithWindows = v->asBool(cfg.startWithWindows);
+        if (const auto* v = j.get("autoScrollBarDragEnabled")) {
+            cfg.autoScrollBarDragEnabled = v->asBool(cfg.autoScrollBarDragEnabled);
+        }
+        if (const auto* v = j.get("scrollBarReleaseMs")) {
+            cfg.scrollBarReleaseMs = v->asInt(cfg.scrollBarReleaseMs);
+        }
+        if (const auto* v = j.get("scrollBarPeelOffPx")) {
+            cfg.scrollBarPeelOffPx = v->asInt(cfg.scrollBarPeelOffPx);
+        }
         if (const auto* v = j.get("blacklistedProcesses"); v && v->isArray()) {
             for (const auto& item : v->asArray()) {
                 if (item.isString()) cfg.blacklistedProcesses.push_back(item.asString());

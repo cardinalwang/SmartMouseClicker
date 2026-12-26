@@ -119,7 +119,7 @@ void OverlayRing::destroy() {
     }
 }
 
-void OverlayRing::renderBitmap(double progress, bool isDouble) {
+void OverlayRing::renderBitmap(double progress, RingMode mode) {
     if (!pixels_) return;
     std::memset(pixels_, 0, sizeof(uint32_t) * kRingSize * kRingSize);
 
@@ -130,12 +130,23 @@ void OverlayRing::renderBitmap(double progress, bool isDouble) {
     const double innerR = 11.2;
     const double innerHalfW = 1.4;
 
-    // Sky Blue (#2563EB) for single click, Warm Orange (#EA580C) for double click.
-    const uint8_t fgR = isDouble ? 234 : 37;
-    const uint8_t fgG = isDouble ? 88 : 99;
-    const uint8_t fgB = isDouble ? 12 : 235;
+    uint8_t fgR = 37;
+    uint8_t fgG = 99;
+    uint8_t fgB = 235;
+    const bool isDouble = (mode == RingMode::Double);
+    const bool isHolding = (mode == RingMode::ScrollHolding);
+    if (isDouble) {
+        // Warm Orange (#EA580C) for double click.
+        fgR = 234; fgG = 88; fgB = 12;
+    } else if (mode == RingMode::ScrollGrab || isHolding) {
+        // Emerald Green (#16A34A) for scrollbar drag grab / hold.
+        fgR = 22; fgG = 163; fgB = 74;
+    }
 
-    const double sweep = std::clamp(progress, 0.0, 1.0) * 2.0 * kPi;
+    const double clampedProgress = std::clamp(progress, 0.0, 1.0);
+    // While holding, drain the ring from full to empty as release timeout approaches.
+    const double arcFraction = isHolding ? (1.0 - clampedProgress) : clampedProgress;
+    const double sweep = arcFraction * 2.0 * kPi;
 
     for (int y = 0; y < kRingSize; ++y) {
         for (int x = 0; x < kRingSize; ++x) {
@@ -160,23 +171,11 @@ void OverlayRing::renderBitmap(double progress, bool isDouble) {
             double arcSdf = std::abs(dist - outerR) - outerHalfW;
             double ringCov = std::clamp(0.5 - arcSdf, 0.0, 1.0);
             if (ringCov > 0.001 && sweep > 0.01) {
-                double capCov = 0.0;
-                if (angle <= sweep) {
-                    capCov = 1.0;
+                double arcA = 0.0;
+                if (arcFraction >= 0.999 || angle <= sweep) {
+                    arcA = ringCov * 0.92;
                 } else {
                     // Rounded start & end caps.
-                    double startX = cx;
-                    double startY = cy - outerR;
-                    double endX = cx + outerR * std::sin(sweep);
-                    double endY = cy - outerR * std::cos(sweep);
-                    double dStart = std::hypot(x - startX, y - startY) - outerHalfW;
-                    double dEnd = std::hypot(x - endX, y - endY) - outerHalfW;
-                    capCov = std::max(std::clamp(0.5 - dStart, 0.0, 1.0),
-                                      std::clamp(0.5 - dEnd, 0.0, 1.0));
-                }
-                double arcA = std::max(0.0, std::min(1.0, ringCov * (angle <= sweep ? 1.0 : capCov))) * 0.92;
-                if (arcA <= 0.001 && angle > sweep) {
-                    // Direct cap coverage check.
                     double startX = cx;
                     double startY = cy - outerR;
                     double endX = cx + outerR * std::sin(sweep);
@@ -197,25 +196,22 @@ void OverlayRing::renderBitmap(double progress, bool isDouble) {
                 }
             }
 
+            // Solid green center dot indicates active Mouse Down drag hold.
+            if (isHolding) {
+                double dotSdf = dist - 3.2;
+                double dotCov = std::clamp(0.5 - dotSdf, 0.0, 1.0);
+                if (dotCov > 0.001) {
+                    blendPixel(px, 15, 23, 42, std::clamp(0.5 - (dist - 4.0), 0.0, 1.0) * 0.35);
+                    blendPixel(px, fgR, fgG, fgB, dotCov * 0.95);
+                }
+            }
+
             pixels_[y * kRingSize + x] = px;
         }
     }
 }
 
-void OverlayRing::update(POINT cursorPt, double progress, PredictedAction action) {
-    if (!hwnd_ || !memDc_ || action == PredictedAction::None || progress <= 0.02) {
-        hide();
-        return;
-    }
-
-    bool isDouble = (action == PredictedAction::DoubleClick);
-    int bucket = static_cast<int>(std::lround(std::clamp(progress, 0.0, 1.0) * 60.0));
-    if (bucket != lastProgressBucket_ || isDouble != lastIsDouble_) {
-        renderBitmap(progress, isDouble);
-        lastProgressBucket_ = bucket;
-        lastIsDouble_ = isDouble;
-    }
-
+void OverlayRing::presentLayered(POINT cursorPt) {
     POINT dstPt = { cursorPt.x - kRingSize / 2, cursorPt.y - kRingSize / 2 };
     SIZE sz = { kRingSize, kRingSize };
     POINT srcPt = { 0, 0 };
@@ -229,6 +225,42 @@ void OverlayRing::update(POINT cursorPt, double progress, PredictedAction action
         ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
         visible_ = true;
     }
+}
+
+void OverlayRing::update(POINT cursorPt, double progress, PredictedAction action) {
+    if (!hwnd_ || !memDc_ || action == PredictedAction::None || progress <= 0.02) {
+        hide();
+        return;
+    }
+
+    RingMode mode = RingMode::Single;
+    if (action == PredictedAction::DoubleClick) {
+        mode = RingMode::Double;
+    } else if (action == PredictedAction::ScrollBarDrag) {
+        mode = RingMode::ScrollGrab;
+    }
+
+    int bucket = static_cast<int>(std::lround(std::clamp(progress, 0.0, 1.0) * 60.0));
+    if (bucket != lastProgressBucket_ || mode != lastMode_) {
+        renderBitmap(progress, mode);
+        lastProgressBucket_ = bucket;
+        lastMode_ = mode;
+    }
+
+    presentLayered(cursorPt);
+}
+
+void OverlayRing::updateDragHold(POINT cursorPt, double releaseProgress) {
+    if (!hwnd_ || !memDc_) return;
+
+    int bucket = static_cast<int>(std::lround(std::clamp(releaseProgress, 0.0, 1.0) * 60.0));
+    if (bucket != lastProgressBucket_ || lastMode_ != RingMode::ScrollHolding) {
+        renderBitmap(releaseProgress, RingMode::ScrollHolding);
+        lastProgressBucket_ = bucket;
+        lastMode_ = RingMode::ScrollHolding;
+    }
+
+    presentLayered(cursorPt);
 }
 
 void OverlayRing::hide() {

@@ -24,11 +24,20 @@ public:
     void destroy();
 
     void update(POINT cursorPt, double progress, PredictedAction action);
+    void updateDragHold(POINT cursorPt, double releaseProgress);
     void hide();
 
 private:
+    enum class RingMode {
+        Single = 0,
+        Double = 1,
+        ScrollGrab = 2,
+        ScrollHolding = 3
+    };
+
     static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
-    void renderBitmap(double progress, bool isDouble);
+    void renderBitmap(double progress, RingMode mode);
+    void presentLayered(POINT cursorPt);
 
     static constexpr int kRingSize = 48;
     HWND hwnd_ = nullptr;
@@ -38,7 +47,7 @@ private:
     uint32_t* pixels_ = nullptr;
     bool visible_ = false;
     int lastProgressBucket_ = -1;
-    bool lastIsDouble_ = false;
+    RingMode lastMode_ = RingMode::Single;
 };
 
 }  // namespace smc::win32

@@ -18,6 +18,13 @@ struct ClickFireEvent {
     bool triggeredByDoubleDwell = false;
 };
 
+enum class DragReleaseReason {
+    None = 0,
+    DwellTimeout = 1,
+    LateralPeelOff = 2,
+    Cancelled = 3
+};
+
 class DwellEngine {
 public:
     static constexpr int kSignalBWindowMs = 1500;
@@ -32,6 +39,32 @@ public:
                      bool modifiersHeld,
                      int64_t nowMs,
                      const AppConfig& cfg) {
+        if (dragHolding_) {
+            lastCursorX_ = cursorX;
+            lastCursorY_ = cursorY;
+
+            if (modifiersHeld || !cfg.enabled) {
+                pendingDragRelease_ = DragReleaseReason::Cancelled;
+                return;
+            }
+
+            int lateralDist = dragIsHorizontal_
+                                  ? std::abs(cursorY - dragAnchorY_)
+                                  : std::abs(cursorX - dragAnchorX_);
+            if (lateralDist > cfg.scrollBarPeelOffPx) {
+                pendingDragRelease_ = DragReleaseReason::LateralPeelOff;
+                return;
+            }
+
+            if (std::abs(cursorX - dragIdleAnchorX_) > cfg.moveThresholdPx ||
+                std::abs(cursorY - dragIdleAnchorY_) > cfg.moveThresholdPx) {
+                dragIdleAnchorX_ = cursorX;
+                dragIdleAnchorY_ = cursorY;
+                dragLastMoveMs_ = nowMs;
+            }
+            return;
+        }
+
         deltaX_ += dx;
         deltaY_ += dy;
         lastCursorX_ = cursorX;
@@ -70,15 +103,27 @@ public:
                               int sysDoubleClickDistY,
                               const AppConfig& cfg,
                               HabitLearner& learner) {
+        if (isSynthetic) {
+            if (!dragHolding_) {
+                dwellActive_ = false;
+                deltaX_ = 0;
+                deltaY_ = 0;
+                okToClick_ = false;
+            }
+            return;
+        }
+
+        buttonsDownMask_ |= downMask;
+        buttonsDownMask_ &= ~upMask;
+
         dwellActive_ = false;
         deltaX_ = 0;
         deltaY_ = 0;
         okToClick_ = false;
 
-        buttonsDownMask_ |= downMask;
-        buttonsDownMask_ &= ~upMask;
-
-        if (isSynthetic) {
+        if (dragHolding_) {
+            pendingDragRelease_ = DragReleaseReason::Cancelled;
+            lastAutoClick_.valid = false;
             return;
         }
 
@@ -153,11 +198,19 @@ public:
     }
 
     double getDwellProgress(int64_t nowMs, const AppConfig& cfg) const {
-        if (!dwellActive_ || !cfg.enabled || cfg.dwellTimeMs <= 0) {
+        if (!dwellActive_ || dragHolding_ || !cfg.enabled || cfg.dwellTimeMs <= 0) {
             return 0.0;
         }
         double elapsed = static_cast<double>(nowMs - dwellStartMs_);
         return std::clamp(elapsed / static_cast<double>(cfg.dwellTimeMs), 0.0, 1.0);
+    }
+
+    double getDragReleaseProgress(int64_t nowMs, const AppConfig& cfg) const {
+        if (!dragHolding_ || cfg.scrollBarReleaseMs <= 0) {
+            return 0.0;
+        }
+        double elapsed = static_cast<double>(nowMs - dragLastMoveMs_);
+        return std::clamp(elapsed / static_cast<double>(cfg.scrollBarReleaseMs), 0.0, 1.0);
     }
 
     std::optional<ClickFireEvent> pollDwellFire(int64_t nowMs,
@@ -166,10 +219,11 @@ public:
                                                 const ContextKey& ctx,
                                                 bool isSelfProcess,
                                                 const AppConfig& cfg,
-                                                HabitLearner& learner) {
+                                                HabitLearner& learner,
+                                                bool isHorizontalScrollBar = false) {
         flushPendingManualClick(nowMs, nowEpochSec, sysDoubleClickMs, cfg, learner);
 
-        if (!dwellActive_ || !cfg.enabled) {
+        if (dragHolding_ || !dwellActive_ || !cfg.enabled) {
             return std::nullopt;
         }
         if ((nowMs - dwellStartMs_) < cfg.dwellTimeMs) {
@@ -184,6 +238,26 @@ public:
         PredictedAction action = learner.predict(ctx, cfg, isSelfProcess);
         if (action == PredictedAction::None) {
             return std::nullopt;
+        }
+
+        if (action == PredictedAction::ScrollBarDrag) {
+            dragHolding_ = true;
+            dragAnchorX_ = lastCursorX_;
+            dragAnchorY_ = lastCursorY_;
+            dragIdleAnchorX_ = lastCursorX_;
+            dragIdleAnchorY_ = lastCursorY_;
+            dragIsHorizontal_ = isHorizontalScrollBar;
+            dragLastMoveMs_ = nowMs;
+            pendingDragRelease_ = DragReleaseReason::None;
+            lastAutoClick_.valid = false;
+
+            ClickFireEvent ev;
+            ev.action = PredictedAction::ScrollBarDrag;
+            ev.x = lastCursorX_;
+            ev.y = lastCursorY_;
+            ev.context = ctx;
+            ev.triggeredByDoubleDwell = false;
+            return ev;
         }
 
         bool triggeredByDoubleDwell = false;
@@ -223,6 +297,32 @@ public:
         return ev;
     }
 
+    DragReleaseReason pollDragRelease(int64_t nowMs, const AppConfig& cfg) {
+        if (!dragHolding_) {
+            return DragReleaseReason::None;
+        }
+        if (pendingDragRelease_ != DragReleaseReason::None) {
+            DragReleaseReason reason = pendingDragRelease_;
+            finishDragHold();
+            return reason;
+        }
+        if (!cfg.enabled) {
+            finishDragHold();
+            return DragReleaseReason::Cancelled;
+        }
+        if ((nowMs - dragLastMoveMs_) >= cfg.scrollBarReleaseMs) {
+            finishDragHold();
+            return DragReleaseReason::DwellTimeout;
+        }
+        return DragReleaseReason::None;
+    }
+
+    bool cancelDragHold() {
+        if (!dragHolding_) return false;
+        finishDragHold();
+        return true;
+    }
+
     // Predicts what the upcoming dwell click would be (including Signal C upgrade preview)
     // without mutating state.
     PredictedAction previewAction(int64_t nowMs,
@@ -254,12 +354,22 @@ public:
     }
 
     bool isDwellActive() const { return dwellActive_; }
+    bool isDragHolding() const { return dragHolding_; }
     bool hasPendingManualClick() const { return pendingManualClick_.valid; }
-    bool needsTimer() const { return dwellActive_ || pendingManualClick_.valid; }
+    bool needsTimer() const { return dwellActive_ || pendingManualClick_.valid || dragHolding_; }
     int lastCursorX() const { return lastCursorX_; }
     int lastCursorY() const { return lastCursorY_; }
 
 private:
+    void finishDragHold() {
+        dragHolding_ = false;
+        pendingDragRelease_ = DragReleaseReason::None;
+        dwellActive_ = false;
+        deltaX_ = 0;
+        deltaY_ = 0;
+        okToClick_ = false;
+    }
+
     struct LastAutoClick {
         bool valid = false;
         int64_t timeMs = 0;
@@ -285,6 +395,15 @@ private:
     int64_t dwellStartMs_ = 0;
     int lastCursorX_ = 0;
     int lastCursorY_ = 0;
+
+    bool dragHolding_ = false;
+    int dragAnchorX_ = 0;
+    int dragAnchorY_ = 0;
+    int dragIdleAnchorX_ = 0;
+    int dragIdleAnchorY_ = 0;
+    bool dragIsHorizontal_ = false;
+    int64_t dragLastMoveMs_ = 0;
+    DragReleaseReason pendingDragRelease_ = DragReleaseReason::None;
 
     LastAutoClick lastAutoClick_;
     PendingManualClick pendingManualClick_;

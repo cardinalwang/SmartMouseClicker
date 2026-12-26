@@ -73,7 +73,8 @@ enum class RuleOverride {
 enum class PredictedAction {
     None = 0,
     SingleClick = 1,
-    DoubleClick = 2
+    DoubleClick = 2,
+    ScrollBarDrag = 3
 };
 
 struct ContextStats {
@@ -92,6 +93,10 @@ struct ContextStats {
 
 class HabitLearner {
 public:
+    static bool isScrollBarControlType(const std::string& controlType) {
+        return controlType == "Thumb" || controlType == "ScrollBar";
+    }
+
     PredictedAction predict(const ContextKey& ctx,
                             const AppConfig& cfg,
                             bool isSelfProcess = false) const {
@@ -100,12 +105,6 @@ public:
         }
         if (ctx.isValid() && cfg.isProcessBlacklisted(ctx.processName)) {
             return PredictedAction::None;
-        }
-        if (cfg.clickMode == ClickMode::ForceSingle) {
-            return PredictedAction::SingleClick;
-        }
-        if (cfg.clickMode == ClickMode::ForceDouble) {
-            return PredictedAction::DoubleClick;
         }
 
         if (ctx.isValid()) {
@@ -121,7 +120,24 @@ public:
                 if (stats.overrideMode == RuleOverride::ForceDouble) {
                     return PredictedAction::DoubleClick;
                 }
+            }
+        }
 
+        if (cfg.autoScrollBarDragEnabled && isScrollBarControlType(ctx.controlType)) {
+            return PredictedAction::ScrollBarDrag;
+        }
+
+        if (cfg.clickMode == ClickMode::ForceSingle) {
+            return PredictedAction::SingleClick;
+        }
+        if (cfg.clickMode == ClickMode::ForceDouble) {
+            return PredictedAction::DoubleClick;
+        }
+
+        if (ctx.isValid()) {
+            auto it = rules_.find(ctx.toKey());
+            if (it != rules_.end()) {
+                const ContextStats& stats = it->second;
                 double totalScore = stats.singleScore + stats.doubleScore;
                 if (stats.totalObservations >= cfg.minSamplesForAutoDouble && totalScore > 0.0) {
                     double pct = (stats.doubleScore / totalScore) * 100.0;
