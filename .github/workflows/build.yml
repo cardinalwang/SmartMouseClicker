@@ -3,6 +3,7 @@ name: Build and Test
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
 
@@ -40,3 +41,26 @@ jobs:
         with:
           name: SmartMouseClicker-win-${{ matrix.arch }}
           path: SmartMouseClicker-win-${{ matrix.arch }}.zip
+
+  release:
+    runs-on: ubuntu-latest
+    needs: [ linux-tests, windows-build ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -la dist/SmartMouseClicker-win-x64/ dist/SmartMouseClicker-win-x86/
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/SmartMouseClicker-win-x64/SmartMouseClicker-win-x64.zip \
+            dist/SmartMouseClicker-win-x86/SmartMouseClicker-win-x86.zip \
+            --title "SmartMouseClicker ${GITHUB_REF_NAME}" \
+            --notes "原生 Win32 C++17 智慧停留自動點擊工具（基於 DavidAnson/MouseButtonClicker）：包含繁中設定介面、可自訂停頓秒數、游標倒數進度環（藍＝單擊／橘＝雙擊）與單擊／雙擊使用者習慣辨識引擎。解壓縮後直接執行 SmartMouseClicker.exe 即可。"
