@@ -26,6 +26,7 @@ public:
     void update(POINT cursorPt, double progress, PredictedAction action);
     void updateDragHold(POINT cursorPt, double releaseProgress);
     void hide();
+    HWND handle() const { return hwnd_; }
 
 private:
     enum class RingMode {

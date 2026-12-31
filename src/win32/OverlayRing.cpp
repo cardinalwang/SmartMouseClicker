@@ -196,13 +196,14 @@ void OverlayRing::renderBitmap(double progress, RingMode mode) {
                 }
             }
 
-            // Solid green center dot indicates active Mouse Down drag hold.
+            // Hollow inner green ring indicates active Mouse Down drag hold while keeping cursor center clear.
             if (isHolding) {
-                double dotSdf = dist - 3.2;
-                double dotCov = std::clamp(0.5 - dotSdf, 0.0, 1.0);
-                if (dotCov > 0.001) {
-                    blendPixel(px, 15, 23, 42, std::clamp(0.5 - (dist - 4.0), 0.0, 1.0) * 0.35);
-                    blendPixel(px, fgR, fgG, fgB, dotCov * 0.95);
+                double innerSdf = std::abs(dist - innerR) - 1.6;
+                double innerCov = std::clamp(0.5 - innerSdf, 0.0, 1.0);
+                if (innerCov > 0.001) {
+                    double innerHalo = std::clamp(0.5 - (std::abs(dist - innerR) - 2.3), 0.0, 1.0) * 0.28;
+                    blendPixel(px, 15, 23, 42, innerHalo);
+                    blendPixel(px, fgR, fgG, fgB, innerCov * 0.90);
                 }
             }
 

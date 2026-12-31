@@ -1,5 +1,6 @@
 #include "UiContextProbe.h"
 #include "StringUtil.h"
+#include "../core/ScrollBarHeuristic.h"
 
 #include <ole2.h>
 #include <uiautomation.h>
@@ -18,6 +19,85 @@ namespace smc::win32 {
 namespace {
 int64_t monotonicMs() {
     return static_cast<int64_t>(GetTickCount64());
+}
+
+struct EnumFindData {
+    POINT pt = {};
+    HWND ignoreHwnd = nullptr;
+    HWND found = nullptr;
+};
+
+BOOL CALLBACK enumWindowsAtPointProc(HWND hwnd, LPARAM lParam) {
+    auto* data = reinterpret_cast<EnumFindData*>(lParam);
+    if (!hwnd || hwnd == data->ignoreHwnd) return TRUE;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || !IsWindowEnabled(hwnd)) return TRUE;
+
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((exStyle & WS_EX_TRANSPARENT) != 0 && (exStyle & WS_EX_LAYERED) != 0) {
+        return TRUE;
+    }
+
+    RECT rc = {};
+    if (!GetWindowRect(hwnd, &rc) || !PtInRect(&rc, data->pt)) {
+        return TRUE;
+    }
+
+    data->found = hwnd;
+    return FALSE;
+}
+
+HWND refineChildAtPoint(HWND top, POINT pt) {
+    HWND cur = top;
+    for (int depth = 0; depth < 8 && cur; ++depth) {
+        POINT clientPt = pt;
+        ScreenToClient(cur, &clientPt);
+        HWND child = ChildWindowFromPointEx(
+            cur, clientPt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
+        if (!child || child == cur) break;
+        cur = child;
+    }
+    return cur;
+}
+
+bool isRectHorizontalScrollBar(const RECT& br) {
+    long w = br.right - br.left;
+    long h = br.bottom - br.top;
+    return (w > 0 && h > 0 && (w * 2 > h * 3));
+}
+
+bool isScrollBarInfoVisibleAndInTrack(const SCROLLBARINFO& sbi, POINT pt, bool horizontal) {
+    constexpr DWORD kHiddenMask =
+        STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN | STATE_SYSTEM_UNAVAILABLE;
+    if ((sbi.rgstate[0] & kHiddenMask) != 0) {
+        return false;
+    }
+    if (!PtInRect(&sbi.rcScrollBar, pt)) {
+        return false;
+    }
+    if (horizontal) {
+        return pt.x >= (sbi.rcScrollBar.left + sbi.dxyLineButton) &&
+               pt.x <= (sbi.rcScrollBar.right - sbi.dxyLineButton);
+    }
+    return pt.y >= (sbi.rcScrollBar.top + sbi.dxyLineButton) &&
+           pt.y <= (sbi.rcScrollBar.bottom - sbi.dxyLineButton);
+}
+
+int getWindowDpiSafe(HWND hwnd) {
+    if (hwnd) {
+        HDC dc = GetDC(hwnd);
+        if (dc) {
+            int dpi = GetDeviceCaps(dc, LOGPIXELSX);
+            ReleaseDC(hwnd, dc);
+            if (dpi > 0) return dpi;
+        }
+    }
+    HDC screenDc = GetDC(nullptr);
+    if (screenDc) {
+        int dpi = GetDeviceCaps(screenDc, LOGPIXELSX);
+        ReleaseDC(nullptr, screenDc);
+        if (dpi > 0) return dpi;
+    }
+    return 96;
 }
 }  // namespace
 
@@ -47,20 +127,23 @@ void UiContextProbe::stop() {
     }
 }
 
-void UiContextProbe::requestAsyncProbe(POINT pt) {
+uint64_t UiContextProbe::requestAsyncProbe(POINT pt) {
+    uint64_t seq = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!running_) return;
+        if (!running_) return 0;
         pendingPt_ = pt;
         hasPending_ = true;
-        ++requestSeq_;
+        seq = ++requestSeq_;
     }
     cv_.notify_one();
+    return seq;
 }
 
-ProbeResult UiContextProbe::getCachedResult(POINT pt, int maxDistPx) const {
+ProbeResult UiContextProbe::getCachedResult(POINT pt, int maxDistPx, uint64_t minSeq) const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (latest_.valid &&
+        latest_.seq >= minSeq &&
         std::abs(latest_.x - pt.x) <= maxDistPx &&
         std::abs(latest_.y - pt.y) <= maxDistPx) {
         return latest_;
@@ -73,13 +156,13 @@ ProbeResult UiContextProbe::probeAt(POINT pt, int timeoutMs) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (latest_.valid &&
-            std::abs(latest_.x - pt.x) <= 8 &&
-            std::abs(latest_.y - pt.y) <= 8 &&
-            (monotonicMs() - latest_.timestampMs) <= 400) {
+            std::abs(latest_.x - pt.x) <= 3 &&
+            std::abs(latest_.y - pt.y) <= 3 &&
+            (monotonicMs() - latest_.timestampMs) <= 250) {
             return latest_;
         }
         if (!running_) {
-            return probeWindowOnly(pt);
+            return probeWindowOnly(pt, ignoredHwnd_.load());
         }
         pendingPt_ = pt;
         hasPending_ = true;
@@ -93,21 +176,40 @@ ProbeResult UiContextProbe::probeAt(POINT pt, int timeoutMs) {
             return !running_ || completedSeq_ >= targetSeq;
         });
         if (ok && latest_.valid &&
-            std::abs(latest_.x - pt.x) <= 12 &&
-            std::abs(latest_.y - pt.y) <= 12) {
+            latest_.seq >= targetSeq &&
+            std::abs(latest_.x - pt.x) <= 6 &&
+            std::abs(latest_.y - pt.y) <= 6) {
             return latest_;
         }
     }
-    return probeWindowOnly(pt);
+    return probeWindowOnly(pt, ignoredHwnd_.load());
 }
 
-ProbeResult UiContextProbe::probeWindowOnly(POINT pt) {
+HWND UiContextProbe::windowFromPointIgnoring(POINT pt, HWND ignoreHwnd) {
+    HWND hwnd = WindowFromPoint(pt);
+    if (hwnd && hwnd != ignoreHwnd) {
+        return hwnd;
+    }
+    if (!ignoreHwnd) {
+        return hwnd;
+    }
+    EnumFindData data;
+    data.pt = pt;
+    data.ignoreHwnd = ignoreHwnd;
+    EnumWindows(enumWindowsAtPointProc, reinterpret_cast<LPARAM>(&data));
+    if (!data.found) {
+        return nullptr;
+    }
+    return refineChildAtPoint(data.found, pt);
+}
+
+ProbeResult UiContextProbe::probeWindowOnly(POINT pt, HWND ignoreHwnd) {
     ProbeResult res;
     res.x = pt.x;
     res.y = pt.y;
     res.timestampMs = monotonicMs();
 
-    HWND hwnd = WindowFromPoint(pt);
+    HWND hwnd = windowFromPointIgnoring(pt, ignoreHwnd);
     if (!hwnd) {
         return res;
     }
@@ -196,12 +298,17 @@ std::string UiContextProbe::controlTypeToString(long id) {
 void UiContextProbe::workerLoop() {
     HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     IUIAutomation* uia = nullptr;
+    IUIAutomationTreeWalker* rawWalker = nullptr;
     if (SUCCEEDED(coHr) || coHr == RPC_E_CHANGED_MODE) {
         HRESULT hr = CoCreateInstance(
             CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
             IID_PPV_ARGS(&uia));
         if (FAILED(hr)) {
             uia = nullptr;
+        } else {
+            if (FAILED(uia->get_RawViewWalker(&rawWalker))) {
+                rawWalker = nullptr;
+            }
         }
     }
 
@@ -217,65 +324,183 @@ void UiContextProbe::workerLoop() {
             hasPending_ = false;
         }
 
-        ProbeResult res = probeWindowOnly(pt);
+        const HWND ignoreHwnd = ignoredHwnd_.load();
+        HWND targetHwnd = windowFromPointIgnoring(pt, ignoreHwnd);
+        ProbeResult res = probeWindowOnly(pt, ignoreHwnd);
+
+        // Layer 1: UI Automation with overlay self-hit exclusion, identifier hints, and parent walk.
         if (uia && !res.isSelfProcess) {
             IUIAutomationElement* elem = nullptr;
             HRESULT hr = uia->ElementFromPoint(pt, &elem);
             if (SUCCEEDED(hr) && elem) {
-                CONTROLTYPEID ctrlType = 0;
-                if (SUCCEEDED(elem->get_CurrentControlType(&ctrlType))) {
-                    res.context.controlType = controlTypeToString(static_cast<long>(ctrlType));
-                    if (ctrlType == UIA_ThumbControlTypeId || ctrlType == UIA_ScrollBarControlTypeId) {
-                        RECT br = {};
-                        if (SUCCEEDED(elem->get_CurrentBoundingRectangle(&br))) {
-                            long w = br.right - br.left;
-                            long h = br.bottom - br.top;
-                            if (w > 0 && h > 0 && (w * 2 > h * 3)) {
+                bool isIgnoredOverlay = false;
+                UIA_HWND natHwnd = nullptr;
+                if (SUCCEEDED(elem->get_CurrentNativeWindowHandle(&natHwnd)) &&
+                    ignoreHwnd != nullptr &&
+                    reinterpret_cast<HWND>(natHwnd) == ignoreHwnd) {
+                    isIgnoredOverlay = true;
+                }
+
+                std::string elemClassName;
+                BSTR cls = nullptr;
+                if (SUCCEEDED(elem->get_CurrentClassName(&cls)) && cls) {
+                    elemClassName = wideToUtf8(std::wstring(cls, SysStringLen(cls)));
+                    SysFreeString(cls);
+                    if (elemClassName == "SmartMouseClicker_OverlayRing") {
+                        isIgnoredOverlay = true;
+                    }
+                }
+
+                if (isIgnoredOverlay) {
+                    elem->Release();
+                    elem = nullptr;
+                } else {
+                    CONTROLTYPEID ctrlType = 0;
+                    if (SUCCEEDED(elem->get_CurrentControlType(&ctrlType))) {
+                        res.context.controlType = controlTypeToString(static_cast<long>(ctrlType));
+                        if (ctrlType == UIA_ThumbControlTypeId ||
+                            ctrlType == UIA_ScrollBarControlTypeId) {
+                            RECT br = {};
+                            if (SUCCEEDED(elem->get_CurrentBoundingRectangle(&br)) &&
+                                isRectHorizontalScrollBar(br)) {
                                 res.isHorizontalScrollBar = true;
+                            }
+                        } else if (ctrlType != UIA_ButtonControlTypeId) {
+                            std::string autoId;
+                            BSTR aid = nullptr;
+                            if (SUCCEEDED(elem->get_CurrentAutomationId(&aid)) && aid) {
+                                autoId = wideToUtf8(std::wstring(aid, SysStringLen(aid)));
+                                SysFreeString(aid);
+                            }
+                            if (isScrollBarIdentifierHint(autoId) ||
+                                isScrollBarIdentifierHint(elemClassName)) {
+                                res.context.controlType = "ScrollBar";
+                                RECT br = {};
+                                if (SUCCEEDED(elem->get_CurrentBoundingRectangle(&br)) &&
+                                    isRectHorizontalScrollBar(br)) {
+                                    res.isHorizontalScrollBar = true;
+                                }
+                            } else if (rawWalker) {
+                                // WPF / WinUI 3 / Qt scrollbars often return an inner child element.
+                                IUIAutomationElement* cur = elem;
+                                cur->AddRef();
+                                for (int depth = 0; depth < 2; ++depth) {
+                                    IUIAutomationElement* parent = nullptr;
+                                    if (FAILED(rawWalker->GetParentElement(cur, &parent)) || !parent) {
+                                        break;
+                                    }
+                                    cur->Release();
+                                    cur = parent;
+                                    CONTROLTYPEID parentType = 0;
+                                    if (SUCCEEDED(cur->get_CurrentControlType(&parentType)) &&
+                                        parentType == UIA_ScrollBarControlTypeId) {
+                                        res.context.controlType = "ScrollBar";
+                                        RECT br = {};
+                                        if (SUCCEEDED(cur->get_CurrentBoundingRectangle(&br)) &&
+                                            isRectHorizontalScrollBar(br)) {
+                                            res.isHorizontalScrollBar = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                                cur->Release();
                             }
                         }
                     }
-                }
-                int pidVal = 0;
-                if (SUCCEEDED(elem->get_CurrentProcessId(&pidVal)) && pidVal > 0) {
-                    DWORD elemPid = static_cast<DWORD>(pidVal);
-                    res.isSelfProcess = (elemPid == selfPid_.load());
-                    std::string elemProc = queryProcessBaseName(elemPid);
-                    if (!elemProc.empty()) {
-                        res.context.processName = std::move(elemProc);
+
+                    int pidVal = 0;
+                    if (SUCCEEDED(elem->get_CurrentProcessId(&pidVal)) && pidVal > 0) {
+                        DWORD elemPid = static_cast<DWORD>(pidVal);
+                        res.isSelfProcess = (elemPid == selfPid_.load());
+                        std::string elemProc = queryProcessBaseName(elemPid);
+                        if (!elemProc.empty()) {
+                            res.context.processName = std::move(elemProc);
+                        }
                     }
-                }
-                // If window class was empty or wrapper, keep the HWND class unless empty.
-                if (res.context.windowClass.empty()) {
-                    BSTR cls = nullptr;
-                    if (SUCCEEDED(elem->get_CurrentClassName(&cls)) && cls) {
-                        res.context.windowClass = wideToUtf8(std::wstring(cls, SysStringLen(cls)));
-                        SysFreeString(cls);
+                    if (res.context.windowClass.empty() && !elemClassName.empty()) {
+                        res.context.windowClass = elemClassName;
                     }
+                    elem->Release();
+                    res.valid = res.context.isValid();
                 }
-                elem->Release();
-                res.valid = res.context.isValid();
             }
         }
-        // Classic Win32 non-client scrollbar fallback (safe off the UI thread with timeout).
+
+        // Layer 2: Win32 scrollbar class check, GetScrollBarInfo, and WM_NCHITTEST fallback.
         if (!res.isSelfProcess &&
             res.context.controlType != "Thumb" &&
             res.context.controlType != "ScrollBar" &&
             res.context.controlType != "Button") {
-            HWND hwnd = WindowFromPoint(pt);
-            DWORD_PTR hit = 0;
-            if (hwnd &&
-                SendMessageTimeoutW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y),
-                                    SMTO_ABORTIFHUNG, 30, &hit) != 0) {
-                if (hit == HTVSCROLL) {
+            HWND cur = targetHwnd;
+            for (int depth = 0; depth < 3 && cur; ++depth) {
+                std::string clsName = queryWindowClassUtf8(cur);
+                if (isScrollBarIdentifierHint(clsName)) {
+                    RECT wr = {};
+                    res.context.controlType = "ScrollBar";
+                    if (GetWindowRect(cur, &wr)) {
+                        res.isHorizontalScrollBar = isRectHorizontalScrollBar(wr);
+                    }
+                    break;
+                }
+
+                SCROLLBARINFO sbi = {};
+                sbi.cbSize = sizeof(sbi);
+                if (GetScrollBarInfo(cur, OBJID_VSCROLL, &sbi) &&
+                    isScrollBarInfoVisibleAndInTrack(sbi, pt, false)) {
                     res.context.controlType = "ScrollBar";
                     res.isHorizontalScrollBar = false;
-                } else if (hit == HTHSCROLL) {
+                    break;
+                }
+
+                sbi = {};
+                sbi.cbSize = sizeof(sbi);
+                if (GetScrollBarInfo(cur, OBJID_HSCROLL, &sbi) &&
+                    isScrollBarInfoVisibleAndInTrack(sbi, pt, true)) {
                     res.context.controlType = "ScrollBar";
                     res.isHorizontalScrollBar = true;
+                    break;
+                }
+
+                DWORD_PTR hit = 0;
+                if (SendMessageTimeoutW(cur, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y),
+                                        SMTO_ABORTIFHUNG, 30, &hit) != 0) {
+                    if (hit == HTVSCROLL) {
+                        res.context.controlType = "ScrollBar";
+                        res.isHorizontalScrollBar = false;
+                        break;
+                    }
+                    if (hit == HTHSCROLL) {
+                        res.context.controlType = "ScrollBar";
+                        res.isHorizontalScrollBar = true;
+                        break;
+                    }
+                }
+
+                cur = GetParent(cur);
+            }
+        }
+
+        // Layer 3: Browser / Electron right-edge viewport scrollbar heuristic.
+        if (!res.isSelfProcess &&
+            res.context.controlType != "Thumb" &&
+            res.context.controlType != "ScrollBar" &&
+            targetHwnd != nullptr) {
+            RECT cr = {};
+            if (GetClientRect(targetHwnd, &cr)) {
+                POINT corners[2] = { { cr.left, cr.top }, { cr.right, cr.bottom } };
+                MapWindowPoints(targetHwnd, nullptr, corners, 2);
+                RectInt screenClient = { corners[0].x, corners[0].y, corners[1].x, corners[1].y };
+                int dpi = getWindowDpiSafe(targetHwnd);
+                if (isBrowserRightEdgeScrollZone(
+                        res.context.processName, res.context.windowClass,
+                        res.context.controlType, pt.x, pt.y, screenClient, dpi)) {
+                    res.context.controlType = "ScrollBar";
+                    res.isHorizontalScrollBar = false;
                 }
             }
         }
+
+        res.seq = seq;
         res.timestampMs = monotonicMs();
 
         {
@@ -286,6 +511,7 @@ void UiContextProbe::workerLoop() {
         doneCv_.notify_all();
     }
 
+    if (rawWalker) rawWalker->Release();
     if (uia) uia->Release();
     if (SUCCEEDED(coHr)) CoUninitialize();
 }

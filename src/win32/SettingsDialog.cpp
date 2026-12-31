@@ -103,7 +103,8 @@ void SettingsDialog::show(HINSTANCE hInstance,
         loadFromState();
         populateRulesList();
         if (callbacks_.getLastContext) {
-            updateLastContextLabel(callbacks_.getLastContext());
+            ContextKey ctx = callbacks_.getLastContext();
+            updateLastContextLabel(ctx, workingLearner_.predict(ctx, workingCfg_, false));
         }
         ShowWindow(hwnd_, SW_SHOW);
         SetForegroundWindow(hwnd_);
@@ -181,10 +182,15 @@ void SettingsDialog::close() {
 void SettingsDialog::refreshLiveInfo(const ContextKey& lastCtx, const HabitLearner& learner) {
     if (!hwnd_) return;
     workingLearner_ = learner;
-    updateLastContextLabel(lastCtx);
+    updateLastContextLabel(lastCtx, workingLearner_.predict(lastCtx, workingCfg_, false));
     if (activeTab_ == 1) {
         populateRulesList();
     }
+}
+
+void SettingsDialog::refreshContextOnly(const ContextKey& lastCtx, PredictedAction pred) {
+    if (!hwnd_) return;
+    updateLastContextLabel(lastCtx, pred);
 }
 
 HWND SettingsDialog::createCtrl(const wchar_t* cls,
@@ -514,7 +520,7 @@ void SettingsDialog::clearAllRules() {
     }
 }
 
-void SettingsDialog::updateLastContextLabel(const ContextKey& ctx) {
+void SettingsDialog::updateLastContextLabel(const ContextKey& ctx, PredictedAction pred) {
     if (!lblLastContext_) return;
     if (!ctx.isValid()) {
         SetWindowTextW(lblLastContext_, L"最近偵測情境：（尚未偵測）");
@@ -522,7 +528,8 @@ void SettingsDialog::updateLastContextLabel(const ContextKey& ctx) {
     }
     std::wstring msg = L"最近偵測情境：" + utf8ToWide(ctx.processName) + L" | " +
                        utf8ToWide(ctx.windowClass) + L" | " +
-                       utf8ToWide(ctx.controlType);
+                       utf8ToWide(ctx.controlType) +
+                       L"  →  將執行：" + predictedLabel(pred);
     SetWindowTextW(lblLastContext_, msg.c_str());
 }
 
@@ -561,7 +568,8 @@ LRESULT SettingsDialog::handleMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
             loadFromState();
             populateRulesList();
             if (callbacks_.getLastContext) {
-                updateLastContextLabel(callbacks_.getLastContext());
+                ContextKey ctx = callbacks_.getLastContext();
+                updateLastContextLabel(ctx, workingLearner_.predict(ctx, workingCfg_, false));
             }
             return 0;
 

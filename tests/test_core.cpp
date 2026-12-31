@@ -2,6 +2,7 @@
 #include "../src/core/DwellEngine.h"
 #include "../src/core/HabitLearner.h"
 #include "../src/core/MiniJson.h"
+#include "../src/core/ScrollBarHeuristic.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -437,6 +438,57 @@ void testScrollBarDragEngineLifecycle() {
     EXPECT(!engine.isDragHolding());
 }
 
+void testBrowserScrollBarHeuristic() {
+    EXPECT(smc::isScrollBarIdentifierHint("VerticalScrollBar"));
+    EXPECT(smc::isScrollBarIdentifierHint("my_vscroll_track"));
+    EXPECT(smc::isScrollBarIdentifierHint("HorizontalThumb"));
+    EXPECT(!smc::isScrollBarIdentifierHint("SubmitButton"));
+    EXPECT(!smc::isScrollBarIdentifierHint(""));
+
+    EXPECT(smc::isKnownBrowserOrElectronContext("chrome.exe", "Chrome_WidgetWin_1"));
+    EXPECT(smc::isKnownBrowserOrElectronContext("MSEDGE.EXE", "Chrome_RenderWidgetHostHWND"));
+    EXPECT(smc::isKnownBrowserOrElectronContext("firefox.exe", "MozillaWindowClass"));
+    EXPECT(smc::isKnownBrowserOrElectronContext("code.exe", "Chrome_WidgetWin_1"));
+    EXPECT(!smc::isKnownBrowserOrElectronContext("notepad.exe", "Edit"));
+
+    smc::RectInt fullRect{0, 0, 1920, 1080};
+
+    // Chrome render child: right edge inside viewport -> true (96 DPI, 22px edge, 18px top/bottom).
+    EXPECT(smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_RenderWidgetHostHWND", "Document", 1910, 500, fullRect, 96));
+    EXPECT(smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_RenderWidgetHostHWND", "Pane", 1898, 25, fullRect, 96));
+    EXPECT(!smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_RenderWidgetHostHWND", "Document", 1890, 500, fullRect, 96));
+    EXPECT(!smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_RenderWidgetHostHWND", "Document", 1910, 10, fullRect, 96));
+    EXPECT(!smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_RenderWidgetHostHWND", "Document", 1910, 1070, fullRect, 96));
+
+    // Top-level Chrome_WidgetWin_1 excludes top 110px (tabs/address bar/close button).
+    EXPECT(!smc::isBrowserRightEdgeScrollZone("msedge.exe", "Chrome_WidgetWin_1", "Unknown", 1910, 50, fullRect, 96));
+    EXPECT(!smc::isBrowserRightEdgeScrollZone("msedge.exe", "Chrome_WidgetWin_1", "Unknown", 1910, 105, fullRect, 96));
+    EXPECT(smc::isBrowserRightEdgeScrollZone("msedge.exe", "Chrome_WidgetWin_1", "Unknown", 1910, 200, fullRect, 96));
+
+    // Firefox and Electron (code.exe) right-edge support.
+    EXPECT(smc::isBrowserRightEdgeScrollZone("firefox.exe", "MozillaWindowClass", "Document", 1912, 400, fullRect, 96));
+    EXPECT(smc::isBrowserRightEdgeScrollZone("code.exe", "Chrome_WidgetWin_1", "Pane", 1912, 400, fullRect, 96));
+
+    // Interactive UIA controls must NEVER trigger right-edge scrollbar heuristic.
+    EXPECT(!smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_RenderWidgetHostHWND", "Button", 1910, 500, fullRect, 96));
+    EXPECT(!smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_RenderWidgetHostHWND", "Hyperlink", 1910, 500, fullRect, 96));
+    EXPECT(!smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_RenderWidgetHostHWND", "TabItem", 1910, 500, fullRect, 96));
+    EXPECT(!smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_RenderWidgetHostHWND", "Edit", 1910, 500, fullRect, 96));
+
+    // Non-browser apps must return false.
+    EXPECT(!smc::isBrowserRightEdgeScrollZone("notepad.exe", "Edit", "Document", 1910, 500, fullRect, 96));
+
+    // Tiny windows must return false.
+    smc::RectInt tinyRect{0, 0, 180, 100};
+    EXPECT(!smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_RenderWidgetHostHWND", "Document", 175, 50, tinyRect, 96));
+
+    // High-DPI (144 DPI = 150%): edgeWidth = 33px, topExclude on top-level = 165px.
+    EXPECT(smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_WidgetWin_1", "Document", 1888, 300, fullRect, 144));
+    EXPECT(!smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_WidgetWin_1", "Document", 1880, 300, fullRect, 144));
+    EXPECT(!smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_WidgetWin_1", "Document", 1910, 140, fullRect, 144));
+    EXPECT(smc::isBrowserRightEdgeScrollZone("chrome.exe", "Chrome_WidgetWin_1", "Document", 1910, 170, fullRect, 144));
+}
+
 }  // namespace
 
 int main() {
@@ -450,6 +502,7 @@ int main() {
     testSelfProcessNeverLearnsOrDoubleDwells();
     testScrollBarConfigAndPrediction();
     testScrollBarDragEngineLifecycle();
+    testBrowserScrollBarHeuristic();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return (g_failed == 0) ? 0 : 1;

@@ -27,10 +27,12 @@ constexpr UINT kTrayIconId = 1;
 constexpr UINT_PTR kTimerTickId = 1;
 constexpr UINT_PTR kTimerSecondClickId = 2;
 constexpr UINT_PTR kTimerSaveId = 3;
+constexpr UINT_PTR kTimerUiRefreshId = 4;
 
 constexpr UINT kTickIntervalMs = 16;
 constexpr UINT kDoubleClickGapMs = 30;
 constexpr UINT kAutoSaveIntervalMs = 15000;
+constexpr UINT kUiRefreshIntervalMs = 500;
 constexpr int kHotkeyPauseId = 1;
 
 enum MenuId : UINT {
@@ -117,6 +119,7 @@ bool TrayApp::init(HINSTANCE hInstance) {
     registerPauseHotkey();
     addTrayIcon();
     ring_.create(hInstance_);
+    probe_.setIgnoredWindow(ring_.handle());
     probe_.start();
 
     SetTimer(hwnd_, kTimerSaveId, kAutoSaveIntervalMs, nullptr);
@@ -142,6 +145,7 @@ void TrayApp::shutdown() {
         KillTimer(hwnd_, kTimerTickId);
         KillTimer(hwnd_, kTimerSecondClickId);
         KillTimer(hwnd_, kTimerSaveId);
+        KillTimer(hwnd_, kTimerUiRefreshId);
         UnregisterHotKey(hwnd_, kHotkeyPauseId);
     }
     settings_.close();
@@ -459,15 +463,17 @@ void TrayApp::handleRawInput(LPARAM lParam) {
         if (engine_.isDragHolding()) {
             DragReleaseReason rel = engine_.pollDragRelease(nowMs, config_);
             if (rel != DragReleaseReason::None) {
-                sendLeftUp();
                 ring_.hide();
+                sendLeftUp();
             } else if (config_.showProgressRing) {
                 ring_.updateDragHold(pt, engine_.getDragReleaseProgress(nowMs, config_));
             }
-        } else if (engine_.isDwellActive()) {
-            probe_.requestAsyncProbe(pt);
         } else {
             ring_.hide();
+            dwellProbeLocked_ = false;
+            if (engine_.isDwellActive()) {
+                dwellProbeMinSeq_ = probe_.requestAsyncProbe(pt);
+            }
         }
         ensureTickTimer();
     } else {
@@ -481,9 +487,9 @@ void TrayApp::handleRawInput(LPARAM lParam) {
 
         ProbeResult pr;
         if (!isSynthetic && !isWheel && (downMask & 0x1u) != 0 && !engine_.isDragHolding()) {
-            pr = probe_.getCachedResult(pt, 20);
+            pr = probe_.getCachedResult(pt, 6, 0);
             if (!pr.valid) {
-                pr = UiContextProbe::probeWindowOnly(pt);
+                pr = UiContextProbe::probeWindowOnly(pt, ring_.handle());
             }
             if (pr.valid && !pr.isSelfProcess) {
                 lastContext_ = pr.context;
@@ -500,8 +506,8 @@ void TrayApp::handleRawInput(LPARAM lParam) {
             GetSystemMetrics(SM_CYDOUBLECLK),
             config_, learner_);
         if (wasHolding && engine_.pollDragRelease(nowMs, config_) != DragReleaseReason::None) {
-            sendLeftUp();
             ring_.hide();
+            sendLeftUp();
         }
         if (!isSynthetic && !isWheel && !wasHolding && !pr.isSelfProcess && (downMask & 0x1u) != 0) {
             rulesDirty_ = true;
@@ -509,6 +515,7 @@ void TrayApp::handleRawInput(LPARAM lParam) {
 
         if (!engine_.isDragHolding()) {
             ring_.hide();
+            dwellProbeLocked_ = false;
         }
         ensureTickTimer();
     }
@@ -529,8 +536,8 @@ void TrayApp::handleTickTimer() {
         }
         DragReleaseReason rel = engine_.pollDragRelease(nowMs, config_);
         if (rel != DragReleaseReason::None) {
-            sendLeftUp();
             ring_.hide();
+            sendLeftUp();
         } else if (config_.showProgressRing) {
             ring_.updateDragHold(pt, engine_.getDragReleaseProgress(nowMs, config_));
         } else {
@@ -542,49 +549,71 @@ void TrayApp::handleTickTimer() {
 
     if (areModifiersHeld() && engine_.isDwellActive()) {
         engine_.cancelDwell();
+        dwellProbeLocked_ = false;
         ring_.hide();
     }
 
     if (engine_.isDwellActive()) {
-        ProbeResult pr = probe_.getCachedResult(pt, 18);
-        if (!pr.valid) {
-            probe_.requestAsyncProbe(pt);
-            pr = UiContextProbe::probeWindowOnly(pt);
-        }
-        if (pr.valid && !pr.isSelfProcess) {
-            lastContext_ = pr.context;
+        if (!dwellProbeLocked_) {
+            ProbeResult pr = probe_.getCachedResult(pt, 3, dwellProbeMinSeq_);
+            if (pr.valid) {
+                dwellProbeResult_ = pr;
+                dwellProbeLocked_ = true;
+            }
         }
 
         double progress = engine_.getDwellProgress(nowMs, config_);
-        PredictedAction preview = engine_.previewAction(nowMs, pr.context, pr.isSelfProcess, config_, learner_);
 
-        if (config_.showProgressRing && progress >= 0.08 && preview != PredictedAction::None) {
-            ring_.update(pt, progress, preview);
+        if (dwellProbeLocked_) {
+            if (dwellProbeResult_.valid && !dwellProbeResult_.isSelfProcess) {
+                lastContext_ = dwellProbeResult_.context;
+            }
+            PredictedAction preview = engine_.previewAction(
+                nowMs, dwellProbeResult_.context, dwellProbeResult_.isSelfProcess, config_, learner_);
+            if (config_.showProgressRing && progress >= 0.12 && preview != PredictedAction::None) {
+                ring_.update(pt, progress, preview);
+            } else {
+                ring_.hide();
+            }
         } else {
+            // Never show the ring before the background probe locks the element under the cursor.
             ring_.hide();
         }
 
-        auto fire = engine_.pollDwellFire(
-            nowMs, nowSec, sysDblMs, pr.context, pr.isSelfProcess,
-            config_, learner_, pr.isHorizontalScrollBar);
-        if (fire.has_value()) {
-            if (fire->action == PredictedAction::ScrollBarDrag) {
-                injectAction(fire->action);
-                if (config_.showProgressRing) {
-                    ring_.updateDragHold(pt, 0.0);
-                } else {
-                    ring_.hide();
-                }
-            } else {
+        if (progress >= 1.0) {
+            if (!dwellProbeLocked_) {
                 ring_.hide();
-                if (fire->triggeredByDoubleDwell) {
-                    rulesDirty_ = true;
+                dwellProbeResult_ = probe_.probeAt(pt, 50);
+                dwellProbeLocked_ = true;
+                if (dwellProbeResult_.valid && !dwellProbeResult_.isSelfProcess) {
+                    lastContext_ = dwellProbeResult_.context;
                 }
-                injectAction(fire->action);
+            }
+
+            auto fire = engine_.pollDwellFire(
+                nowMs, nowSec, sysDblMs,
+                dwellProbeResult_.context, dwellProbeResult_.isSelfProcess,
+                config_, learner_, dwellProbeResult_.isHorizontalScrollBar);
+            if (fire.has_value()) {
+                dwellProbeLocked_ = false;
+                // Always hide OverlayRing BEFORE injecting mouse input.
+                ring_.hide();
+                if (fire->action == PredictedAction::ScrollBarDrag) {
+                    injectAction(fire->action);
+                    if (config_.showProgressRing) {
+                        ring_.updateDragHold(pt, 0.0);
+                    }
+                } else {
+                    if (fire->triggeredByDoubleDwell) {
+                        rulesDirty_ = true;
+                    }
+                    injectAction(fire->action);
+                }
             }
         }
     } else {
         ring_.hide();
+        dwellProbeLocked_ = false;
         if (engine_.hasPendingManualClick()) {
             engine_.flushPendingManualClick(nowMs, nowSec, sysDblMs, config_, learner_);
             if (!engine_.hasPendingManualClick()) {
@@ -611,6 +640,7 @@ void TrayApp::toggleEnabled() {
     releaseScrollBarDrag();
     config_.enabled = !config_.enabled;
     engine_.cancelDwell();
+    dwellProbeLocked_ = false;
     ring_.hide();
     ensureTickTimer();
     updateTrayIcon();
@@ -620,6 +650,7 @@ void TrayApp::toggleEnabled() {
 
 void TrayApp::openSettings() {
     releaseScrollBarDrag();
+    dwellProbeLocked_ = false;
     SettingsCallbacks cb;
     cb.onApply = [this](const AppConfig& newCfg, const HabitLearner& newLearner) {
         applySettings(newCfg, newLearner);
@@ -627,6 +658,9 @@ void TrayApp::openSettings() {
     cb.getLastContext = [this]() { return lastContext_; };
     cb.getConfigPath = []() { return AppStorage::resolveConfigPath(); };
     settings_.show(hInstance_, hwnd_, config_, learner_, std::move(cb));
+    if (settings_.isOpen()) {
+        SetTimer(hwnd_, kTimerUiRefreshId, kUiRefreshIntervalMs, nullptr);
+    }
 }
 
 void TrayApp::applySettings(const AppConfig& newCfg, const HabitLearner& newLearner) {
@@ -646,6 +680,7 @@ void TrayApp::applySettings(const AppConfig& newCfg, const HabitLearner& newLear
     }
 
     engine_.cancelDwell();
+    dwellProbeLocked_ = false;
     ring_.hide();
     ensureTickTimer();
     updateTrayIcon();
@@ -689,6 +724,13 @@ LRESULT TrayApp::handleMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
                 saveStateIfDirty(false);
                 if (settings_.isOpen()) {
                     settings_.refreshLiveInfo(lastContext_, learner_);
+                }
+            } else if (wParam == kTimerUiRefreshId) {
+                if (settings_.isOpen()) {
+                    settings_.refreshContextOnly(
+                        lastContext_, learner_.predict(lastContext_, config_, false));
+                } else {
+                    KillTimer(hwnd_, kTimerUiRefreshId);
                 }
             }
             return 0;

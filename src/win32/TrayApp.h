@@ -73,6 +73,9 @@ private:
     SettingsDialog settings_;
 
     ContextKey lastContext_;
+    bool dwellProbeLocked_ = false;
+    uint64_t dwellProbeMinSeq_ = 0;
+    ProbeResult dwellProbeResult_;
     bool lastAbsValid_ = false;
     LONG lastAbsX_ = 0;
     LONG lastAbsY_ = 0;

@@ -38,6 +38,7 @@ public:
               SettingsCallbacks callbacks);
     void close();
     void refreshLiveInfo(const ContextKey& lastCtx, const HabitLearner& learner);
+    void refreshContextOnly(const ContextKey& lastCtx, PredictedAction pred);
     bool isOpen() const { return hwnd_ != nullptr; }
     HWND handle() const { return hwnd_; }
 
@@ -55,7 +56,7 @@ private:
     void setSelectedRuleOverride(RuleOverride mode);
     void deleteSelectedRule();
     void clearAllRules();
-    void updateLastContextLabel(const ContextKey& ctx);
+    void updateLastContextLabel(const ContextKey& ctx, PredictedAction pred);
     int sc(int px) const { return MulDiv(px, dpi_, 96); }
 
     HWND createCtrl(const wchar_t* cls,
